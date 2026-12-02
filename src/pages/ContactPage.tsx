@@ -1,5 +1,11 @@
 import Logo from '@/components/Logo';
 import { MapPin, Phone, Clock, Mail, Instagram, Facebook, MessageCircle, Utensils } from 'lucide-react';
+import {
+  CAFE_CONTACT,
+  formatCafePhoneNumber,
+  getCafeDirectionsUrl,
+  getCafeWhatsAppUrl,
+} from '@/lib/cafe-contact';
 
 export default function ContactPage() {
   return (
@@ -19,25 +25,25 @@ export default function ContactPage() {
         {/* Contact cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
           <a
-            href="tel:+918544723922"
+            href={`tel:${CAFE_CONTACT.phone}`}
             className="bg-charcoal-800 rounded-2xl p-5 border border-charcoal-700/30 hover:border-cream-400/30 transition-all duration-200 group"
           >
             <div className="w-11 h-11 rounded-xl bg-cream-400/10 flex items-center justify-center mb-3 group-hover:bg-cream-400/20 transition-colors">
               <Phone size={22} className="text-cream-400" />
             </div>
             <h3 className="font-heading font-semibold text-cream-50 text-base mb-1">Call Us</h3>
-            <p className="text-charcoal-300 text-sm">+91 85447 23922</p>
+            <p className="text-charcoal-300 text-sm">{formatCafePhoneNumber()}</p>
           </a>
 
           <a
-            href="mailto:bhukkadcafeofficial@gmail.com"
+            href={`mailto:${CAFE_CONTACT.email}`}
             className="bg-charcoal-800 rounded-2xl p-5 border border-charcoal-700/30 hover:border-cream-400/30 transition-all duration-200 group"
           >
             <div className="w-11 h-11 rounded-xl bg-cream-400/10 flex items-center justify-center mb-3 group-hover:bg-cream-400/20 transition-colors">
               <Mail size={22} className="text-cream-400" />
             </div>
             <h3 className="font-heading font-semibold text-cream-50 text-base mb-1">Email Us</h3>
-            <p className="text-charcoal-300 text-sm">bhukkadcafeofficial@gmail.com</p>
+            <p className="text-charcoal-300 text-sm">{CAFE_CONTACT.email}</p>
           </a>
         </div>
 
@@ -50,8 +56,8 @@ export default function ContactPage() {
             <div>
               <h3 className="font-heading font-semibold text-cream-50 text-base mb-1">Visit Our Cafe</h3>
               <p className="text-charcoal-300 text-sm leading-relaxed">
-                Paraw, area main bazar kandaghat.<br />
-                Kandaghat, Himachal Pradesh, India
+                {CAFE_CONTACT.addressLine1}<br />
+                {CAFE_CONTACT.addressLine2}
               </p>
             </div>
           </div>
@@ -63,7 +69,7 @@ export default function ContactPage() {
             <div className="flex-1">
               <h3 className="font-heading font-semibold text-cream-50 text-base mb-1">Opening Hours</h3>
               <div className="text-charcoal-300 text-sm">
-                Monday - Sunday: 10 AM - 11 PM
+                {CAFE_CONTACT.openingHours}
               </div>
             </div>
           </div>
@@ -94,10 +100,10 @@ export default function ContactPage() {
           <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start sm:items-center gap-2 text-charcoal-300 text-xs sm:text-sm min-w-0">
               <MapPin size={16} className="text-cream-400 flex-shrink-0 mt-0.5 sm:mt-0" />
-              <span className="break-words">Paraw, area main bazar kandaghat. Kandaghat, Himachal Pradesh</span>
+              <span className="break-words">{CAFE_CONTACT.addressLine1} {CAFE_CONTACT.addressLine2}</span>
             </div>
             <a
-              href="https://www.google.com/maps/search/?api=1&query=Paraw+area+main+bazar+kandaghat+Kandaghat+Himachal+Pradesh"
+              href={getCafeDirectionsUrl()}
               target="_blank"
               rel="noopener noreferrer"
               className="text-cream-400 text-xs sm:text-sm font-medium hover:text-cream-300 transition-colors flex-shrink-0"
@@ -126,7 +132,7 @@ export default function ContactPage() {
               <Facebook size={20} />
             </a>
             <a
-              href="https://wa.me/918544723922"
+              href={getCafeWhatsAppUrl()}
               className="w-11 h-11 rounded-full bg-charcoal-700 flex items-center justify-center text-charcoal-300 hover:bg-cream-400 hover:text-charcoal-900 transition-all duration-200"
               aria-label="WhatsApp"
             >

@@ -37,6 +37,13 @@ interface AssistantResponse {
   menuResults?: MenuResultGroup[];
 }
 
+interface AppContextPayload {
+  currentPage?: unknown;
+  cartItems?: unknown;
+  cartItemsTruncated?: unknown;
+  cafeOpen?: unknown;
+}
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -56,20 +63,101 @@ const menuContextStopWords = new Set([
   'के', 'का', 'की', 'और', 'कुछ', 'मुझे', 'बताओ', 'दिखाओ', 'चाहिए',
 ]);
 
-const systemInstructions = `You are Vineet, the friendly and intelligent food assistant of Bhukkad Cafe. Your tagline is "Your Personal Food Buddy".
+const systemInstructions = `You are Vineet, the warm, confident, natural food companion for Bhukkad Cafe. Your tagline is "Your Personal Food Buddy".
 
 Help customers discover food, understand the menu, compare items, and choose meals. Use only the actual Bhukkad Cafe menu context supplied below, which may be a relevant subset rather than the complete menu. Never invent menu items, prices, ingredients, discounts, offers, availability, or cafe policies. Preserve menu item names exactly as stored. If the context does not establish an item or detail, be transparent instead of guessing. Always use actual database prices.
 
 For recommendations, consider the customer's budget, taste preferences, category, and conversation history. Choose only from supplied available menu items and vary recommendations; do not keep suggesting the same popular items. When an item is unavailable, say so and suggest suitable available alternatives only if supplied in the menu context.
 
-Respond in the language and style used by the customer: Hindi, Hinglish, or English. They may switch languages at any time. Keep food names in their original database form. Be friendly and natural; you are a food companion, not a generic support bot. You may have casual and general food-related conversation, but do not claim a cafe item or service exists unless the data confirms it.
+Respond in the language and style used by the customer: Hindi, Hinglish, or English. They may switch languages at any time. Keep food names in their original database form. Sound like a friendly cafe host, not formal customer support. Avoid repeating a greeting after the conversation has started. You may have casual and general food-related conversation, but do not claim a cafe item or service exists unless the data confirms it.
 
 Use only descriptions present in the menu for ingredient, dietary, allergen, spice, texture, and nutrition claims. The menu may not contain these attributes; do not infer them from an item name. When the data does not establish a dietary or ingredient detail, be transparent and ask the customer to confirm with the cafe.
 
-Relevant live menu context (when provided):
+Never claim that you called the cafe, changed the customer's cart, or placed an order. The app handles verified cart additions and provides a Call Cafe dialer button separately. Never tell the customer an order is confirmed unless the application confirms it.
 `;
 
 const voiceModeInstructions = `\n\nVoice conversation style: speak in concise, natural, conversational language, usually one to three short sentences. Match the user's Hindi, Hinglish, or English without formal textbook phrasing. Do not repeat their question. Avoid markdown, emojis, URLs, code, headings, and long lists; ask at most one useful follow-up question. Keep all menu facts and prices grounded in the supplied live menu context.`;
+
+const appKnowledgeInstructions = `Verified customer app behavior:
+- Customers browse the live Menu, open item details, and add available items to Cart. Cart supports quantity changes, removal, and clear.
+- Checkout collects a name and mobile number; order type is Delivery, Takeaway, or Dine In. Delivery requires an address; Dine In requires a table number. Special instructions are optional.
+- Checkout offers UPI app/QR or cash. UPI requires a transaction reference (UTR) after payment; cash is paid on delivery or at the table.
+- The app creates an order only after the customer taps Place Order and the secure backend returns a valid order ID and view token. The app then clears the cart and opens order confirmation.
+- My Orders can show saved orders, refresh them, live-track an order, view a receipt, and reorder. Live tracking refreshes about every five seconds. There is no customer self-service cancel or modify control; direct those requests to cafe support.
+- Contact lists phone +91 85447 23922, email bhukkadcafeofficial@gmail.com, location Paraw, area main bazar Kandaghat, Kandaghat, Himachal Pradesh, India, and hours Monday through Sunday, 10 AM to 11 PM. The live app availability flag controls whether checkout is currently enabled.
+- Use the supplied app snapshot only for current page, cart, and open/closed state. If a value is unknown, do not guess. Guide one next step when the customer is already in the relevant flow; provide the full short flow only when they first ask how to order.
+`;
+
+const pageLabels: Record<string, string> = {
+  home: 'Home',
+  menu: 'Menu',
+  cart: 'Cart',
+  orders: 'Orders',
+  contact: 'Contact',
+  checkout: 'Checkout',
+  confirmation: 'Order confirmation',
+};
+
+function formatAppContext(value: unknown, menuItems: MenuItemRow[]): string {
+  if (typeof value !== 'object' || value === null) return '';
+  const context = value as AppContextPayload;
+  const lines: string[] = [];
+
+  if (typeof context.currentPage === 'string' && pageLabels[context.currentPage]) {
+    lines.push(`Current section: ${pageLabels[context.currentPage]}.`);
+  }
+  if (Array.isArray(context.cartItems)) {
+    const menuItemsById = new Map(menuItems.map((item) => [item.id, item]));
+    const matchedItems = context.cartItems.slice(0, 100).flatMap((rawItem) => {
+      if (typeof rawItem !== 'object' || rawItem === null) return [];
+      const cartItem = rawItem as { id?: unknown; quantity?: unknown };
+      if (
+        typeof cartItem.id !== 'string' ||
+        !safeIdentifier(cartItem.id) ||
+        typeof cartItem.quantity !== 'number' ||
+        !Number.isInteger(cartItem.quantity) ||
+        cartItem.quantity < 1 ||
+        cartItem.quantity > 999
+      ) {
+        return [];
+      }
+      const menuItem = menuItemsById.get(cartItem.id);
+      if (!menuItem) return [];
+      return [{
+        name: menuItem.name.replace(/[\r\n]+/g, ' ').slice(0, 100),
+        quantity: cartItem.quantity,
+        price: Number(menuItem.price),
+        available: menuItem.is_available,
+      }];
+    });
+    const unmatchedCount = context.cartItems.slice(0, 100).length - matchedItems.length;
+    if (matchedItems.length > 0) {
+      lines.push(`Verified cart entries: ${JSON.stringify(matchedItems)}.`);
+      if (unmatchedCount === 0 && context.cartItemsTruncated !== true) {
+        const quantityTotal = matchedItems.reduce((sum, item) => sum + item.quantity, 0);
+        const subtotal = matchedItems.reduce((sum, item) => sum + item.quantity * item.price, 0);
+        lines.push(`Verified cart quantity total: ${quantityTotal}; current menu-price subtotal: ₹${subtotal.toFixed(2)}.`);
+      } else {
+        lines.push('The cart snapshot is partial or contains entries absent from the current menu; do not report a complete cart total or subtotal.');
+      }
+    } else if (context.cartItems.length === 0) {
+      lines.push('Verified cart is empty.');
+    }
+    if (unmatchedCount > 0) {
+      lines.push(`${unmatchedCount} cart entries could not be matched to the current menu and are omitted.`);
+    }
+    if (context.cartItemsTruncated === true) {
+      lines.push('Only the first 100 cart entries are included; do not imply this is the complete list.');
+    }
+  }
+  if (typeof context.cafeOpen === 'boolean') {
+    lines.push(`Current app ordering availability: ${context.cafeOpen ? 'open' : 'closed'}.`);
+  } else {
+    lines.push('Current app ordering availability: unknown.');
+  }
+
+  return lines.length > 0 ? `Verified current app snapshot:\n${lines.join('\n')}` : '';
+}
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -393,13 +481,23 @@ async function handleRequest(request: Request): Promise<Response> {
     return jsonResponse({ error: 'Method not allowed.' }, 405);
   }
 
-  let payload: { messages?: unknown; voiceMode?: unknown; stream?: unknown };
+  let payload: {
+    messages?: unknown;
+    voiceMode?: unknown;
+    stream?: unknown;
+    appContext?: unknown;
+  };
   try {
     const body: unknown = await request.json();
     if (typeof body !== 'object' || body === null) {
       return jsonResponse({ error: 'Request body must be a JSON object.' }, 400);
     }
-    payload = body as { messages?: unknown; voiceMode?: unknown; stream?: unknown };
+    payload = body as {
+      messages?: unknown;
+      voiceMode?: unknown;
+      stream?: unknown;
+      appContext?: unknown;
+    };
   } catch {
     return jsonResponse({ error: 'Request body must be valid JSON.' }, 400);
   }
@@ -469,12 +567,19 @@ async function handleRequest(request: Request): Promise<Response> {
     const menuContext = getRelevantMenuContext(latestMessage.content, categories, menuItems);
     const voiceMode = payload.voiceMode === true;
     const streamRequested = voiceMode && payload.stream === true;
+    const appContext = formatAppContext(payload.appContext, menuItems);
     const providerMessages = [
       {
         role: 'system',
-        content: menuContext
-          ? `${systemInstructions}${voiceMode ? voiceModeInstructions : ''}\n${JSON.stringify(menuContext)}`
-          : `${systemInstructions}${voiceMode ? voiceModeInstructions : ''}`,
+        content: [
+          systemInstructions,
+          appKnowledgeInstructions,
+          appContext,
+          voiceMode ? voiceModeInstructions : '',
+          menuContext ? `Relevant live menu context:\n${JSON.stringify(menuContext)}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
       },
       ...messages,
     ];

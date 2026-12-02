@@ -4,6 +4,7 @@ import { fetchTodayOffers, fetchTodayOffersSetting } from '@/lib/offers-service'
 import { useCafeStatus } from '@/lib/cafe-status-service';
 import { getOptimizedImageUrl, DEFAULT_FOOD_IMAGE } from '@/lib/image-utils';
 import type { MenuItem, Category, Offer } from '@/lib/types';
+import { CAFE_CONTACT, formatCafePhoneNumber } from '@/lib/cafe-contact';
 import QuantitySelector from '@/components/QuantitySelector';
 import { useCart } from '@/lib/cart-context';
 import type { PageId } from '@/components/BottomNav';
@@ -640,7 +641,7 @@ export default function HomePage({ onNavigate, onItemSelect }: HomePageProps) {
                   </div>
                   <div>
                     <h3 className="text-cream-50 font-medium text-sm">Location</h3>
-                    <p className="text-charcoal-300 text-sm">Paraw, area main bazar kandaghat.<br />Kandaghat, Himachal Pradesh, India</p>
+                    <p className="text-charcoal-300 text-sm">{CAFE_CONTACT.addressLine1}<br />{CAFE_CONTACT.addressLine2}</p>
                   </div>
                 </div>
 
@@ -650,8 +651,8 @@ export default function HomePage({ onNavigate, onItemSelect }: HomePageProps) {
                   </div>
                   <div>
                     <h3 className="text-cream-50 font-medium text-sm">Contact</h3>
-                    <a href="tel:+918544723922" className="text-charcoal-300 text-sm hover:text-cream-300 transition-colors">
-                      +91 85447 23922
+                    <a href={`tel:${CAFE_CONTACT.phone}`} className="text-charcoal-300 text-sm hover:text-cream-300 transition-colors">
+                      {formatCafePhoneNumber()}
                     </a>
                   </div>
                 </div>
@@ -662,7 +663,7 @@ export default function HomePage({ onNavigate, onItemSelect }: HomePageProps) {
                   </div>
                   <div>
                     <h3 className="text-cream-50 font-medium text-sm">Opening Hours</h3>
-                    <p className="text-charcoal-300 text-sm">Monday - Sunday: 10 AM - 11 PM</p>
+                    <p className="text-charcoal-300 text-sm">{CAFE_CONTACT.openingHours}</p>
                   </div>
                 </div>
 

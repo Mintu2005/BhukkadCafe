@@ -30,6 +30,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { getWhatsAppUrl } from '@/lib/whatsapp';
+import { CAFE_CONTACT, formatCafePhoneNumber } from '@/lib/cafe-contact';
 
 interface OrderConfirmationPageProps {
   order: Order;
@@ -469,11 +470,11 @@ export default function OrderConfirmationPage({ order, onNavigate, onTrackOrder 
           </button>
 
           <a
-            href="tel:+918544723922"
+            href={`tel:${CAFE_CONTACT.phone}`}
             className="w-full bg-charcoal-800 hover:bg-charcoal-700 text-cream-200 font-medium text-sm py-3 rounded-full transition-colors border border-charcoal-700/60 flex items-center justify-center gap-2"
           >
             <Phone size={16} className="text-cream-400" />
-            Contact Cafe Support (+91 85447 23922)
+            Contact Cafe Support ({formatCafePhoneNumber()})
           </a>
 
           <button

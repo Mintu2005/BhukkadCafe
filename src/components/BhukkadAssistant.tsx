@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   AlertCircle,
   Check,
   LoaderCircle,
   Mic,
+  Phone,
   Plus,
   Send,
   Trash2,
@@ -13,11 +14,19 @@ import {
 } from 'lucide-react';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { SpeechRecognition } from '@capacitor-community/speech-recognition';
-import { QueueStrategy, TextToSpeech } from '@capacitor-community/text-to-speech';
+import {
+  QueueStrategy,
+  TextToSpeech,
+  type SpeechSynthesisVoice as NativeSpeechVoice,
+} from '@capacitor-community/text-to-speech';
 import { useCart } from '@/lib/cart-context';
+import { useCafeStatus } from '@/lib/cafe-status-service';
 import { getOptimizedImageUrl } from '@/lib/image-utils';
+import { fetchMenuItems } from '@/lib/menu-service';
 import { supabase } from '@/lib/supabase';
 import type { Category, MenuItem } from '@/lib/types';
+import type { PageId } from '@/components/BottomNav';
+import { CAFE_CONTACT, formatCafePhoneNumber } from '@/lib/cafe-contact';
 import vineetAvatar from '../../images/ai.jpeg';
 
 interface MenuResultGroup {
@@ -30,6 +39,7 @@ interface AssistantMessage {
   role: 'user' | 'assistant';
   content: string;
   menuResults?: MenuResultGroup[];
+  callNumber?: string;
 }
 
 interface AssistantResponse {
@@ -55,14 +65,33 @@ interface SendMessageOptions {
   onReplyChunk?: (chunk: string) => void;
   onReader?: (reader: ReadableStreamDefaultReader<Uint8Array> | null) => void;
   onMenuResults?: (menuResults: MenuResultGroup[]) => void;
+  onCallNumber?: (phoneNumber: string | null) => void;
 }
 
-interface AvailableSpeechVoice {
+interface SpeechVoiceOption {
+  id: string;
   default: boolean;
   lang: string;
   localService: boolean;
   name: string;
   voiceURI: string;
+  nativeIndex?: number;
+  browserVoice?: SpeechSynthesisVoice;
+}
+
+interface AssistantAppContext {
+  currentPage: PageId;
+  cartItemCount: number;
+  cartSubtotal: number;
+  cartItems: Array<{ id: string; quantity: number }>;
+  cartItemsTruncated: boolean;
+  cafeOpen: boolean | null;
+}
+
+interface LocalAssistantAction {
+  reply: string;
+  menuResults?: MenuResultGroup[];
+  callNumber?: string | null;
 }
 
 interface ScreenWakeLockHandle extends EventTarget {
@@ -111,9 +140,11 @@ function cleanSpokenText(text: string) {
   return text
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/(?:https?:\/\/|www\.)\S+/gi, ' ')
     .replace(/^\s{0,3}#{1,6}\s/gm, '')
+    .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, '')
     .replace(/[*_~`>|]/g, '')
+    .replace(/([!?.,])\1{1,}/g, '$1')
     .replace(/[\p{Extended_Pictographic}\uFE0F]/gu, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -230,6 +261,152 @@ function VineetAvatar({ className, alt = '' }: { className: string; alt?: string
 
 interface BhukkadAssistantProps {
   onOpenChange: (open: boolean) => void;
+  currentPage: PageId;
+}
+
+function normalizeAssistantText(text: string) {
+  return text
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function isCafeContactRequest(text: string) {
+  const asksForNumber =
+    /\b(?:phone|contact|call|cafe|bhukkad)\b.{0,35}\bnumber\b|\bnumber\b.{0,35}\b(?:phone|contact|cafe|bhukkad)\b|(?:फोन|कॉल|नंबर)/i.test(
+      text
+    );
+  const asksToCall =
+    /\b(?:call|phone|dial|connect|talk|speak|contact)\b|(?:कॉल|फोन|बात)/i.test(text);
+  const namesTarget =
+    /\b(?:cafe|bhukkad|vineet|someone|somebody|person|human|staff|team|support)\b|(?:कैफे|विनीत|किसी)/i.test(
+      text
+    );
+  return asksForNumber || (asksToCall && namesTarget);
+}
+
+function isAddToCartRequest(text: string) {
+  if (
+    /^\s*(?:can|could|may|should)\s+i\b/i.test(text) ||
+    /\bhow\s+(?:do|can)\s+i\s+(?:add|put)\b/i.test(text)
+  ) {
+    return false;
+  }
+  return (
+    /\b(?:add|put|include)\b.{0,80}\b(?:cart|basket|bag)\b|\b(?:cart|basket|bag)\b.{0,80}\b(?:add|put|include)\b|\b(?:add|put)\b.{0,80}\b(?:menu item|food|burger|pizza|sandwich|fries|maggie|maggi)\b|(?:कार्ट|टोकरी).*(?:डाल|जोड़|जोड़|ऐड)|(?:डाल|जोड़|जोड़|ऐड).*(?:कार्ट|टोकरी)/i.test(
+      text
+    )
+  );
+}
+
+function isOrderGuidanceRequest(text: string) {
+  return (
+    /\bhow\s+(?:do|can|should)\s+(?:i|we)\s+(?:place\s+)?(?:an?\s+)?order\b|\bhow\s+to\s+order\b|\bsteps?\s+to\s+order\b|\bhow\s+do\s+i\s+checkout\b|\bhelp\s+me\s+order\b|(?:ऑर्डर|आर्डर).{0,30}कैसे|(?:खाना|फूड).{0,30}(?:मंगाऊं|मंगवाऊं|ऑर्डर)/i.test(
+      text
+    ) ||
+    /\border\s+kaise\s+(?:karu|karun|karna|kare|karein|hoga)\b|\b(?:mujhe|main)\s+(?:bhukkad\s+cafe\s+se\s+)?order\s+karna\b/i.test(text)
+  );
+}
+
+function isCafeLocationRequest(text: string) {
+  return (
+    /\b(?:where|location|address)\b.{0,30}\b(?:cafe|bhukkad|you|your)\b|\b(?:cafe|bhukkad)\b.{0,30}\b(?:where|location|address)\b|(?:कैफे|दुकान).{0,20}(?:कहाँ|कहां|पता|लोकेशन)/i.test(
+      text
+    )
+  );
+}
+
+function isCafeEmailRequest(text: string) {
+  return /\b(?:email|e-mail|mail address)\b|(?:ईमेल|मेल आईडी)/i.test(text);
+}
+
+function isCafeOverviewRequest(text: string) {
+  return (
+    /\bwhat\s+is\s+(?:the\s+)?(?:bhukkad\s+cafe|this\s+cafe)\b|\bwhat\s+kind\s+of\s+(?:place|restaurant)\s+is\s+(?:bhukkad\s+cafe|this\s+cafe)\b|(?:भुक्कड़|भुक्कड़)\s+कैफे\s+क्या\s+है/i.test(
+      text
+    )
+  );
+}
+
+function isCafeHoursOrStatusRequest(text: string) {
+  return (
+    /\b(?:is|are)\s+(?:the\s+)?(?:cafe|bhukkad|you)\s+open\b|\bopen\s+now\b|\bopening\s+hours\b|\bwhen\b.{0,25}\b(?:cafe|bhukkad|you)\b|\b(?:cafe|bhukkad)\b.{0,25}\b(?:hours|timing|open|close)\b|\bwhat\s+time\b.{0,25}\b(?:open|close)\b|(?:कैफे|दुकान).{0,25}(?:खुला|खुली|बंद|समय|कब)/i.test(
+      text
+    )
+  );
+}
+
+function isPaymentHelpRequest(text: string) {
+  return (
+    /\b(?:how\s+(?:can|do)\s+i\s+pay|payment\s+methods?|how\s+to\s+pay|pay\s+using|upi|cash\s+on\s+delivery|cod|qr\s+payment)\b|(?:पेमेंट|भुगतान|पैसे).{0,20}(?:कैसे|किससे)/i.test(
+      text
+    )
+  );
+}
+
+function isOrderTrackingRequest(text: string) {
+  return (
+    /\b(?:track|tracking|status)\b.{0,35}\b(?:my\s+)?order\b|\bwhere\s+is\s+my\s+order\b|\bmy\s+order\b.{0,25}\b(?:where|status|arrive)\b|(?:ऑर्डर|आर्डर).{0,30}(?:ट्रैक|स्टेटस|कहाँ|कहां)/i.test(
+      text
+    )
+  );
+}
+
+function isOrderChangeRequest(text: string) {
+  return (
+    /\b(?:cancel|modify|edit|change)\b.{0,30}\b(?:my\s+)?order\b|\b(?:my\s+)?order\b.{0,30}\b(?:cancel|modify|edit|change)\b|(?:ऑर्डर|आर्डर).{0,25}(?:कैंसल|रद्द|बदल|एडिट)/i.test(
+      text
+    )
+  );
+}
+
+function getRequestedAddQuantity(text: string): number | null {
+  const quantityWords: Record<string, number> = {
+    one: 1,
+    a: 1,
+    an: 1,
+    two: 2,
+    three: 3,
+    four: 4,
+    five: 5,
+    ek: 1,
+    do: 2,
+    teen: 3,
+    char: 4,
+    paanch: 5,
+  };
+  const match = text.match(
+    /\b(?:add|put|include)\s+(?:me\s+)?(\d{1,3}|one|a|an|two|three|four|five|ek|do|teen|char|paanch)\b/i
+  );
+  if (!match) return 1;
+  const token = match[1].toLowerCase();
+  const quantity = quantityWords[token] ?? Number(token);
+  return Number.isInteger(quantity) && quantity > 0 && quantity <= 99 ? quantity : null;
+}
+
+function groupMenuItems(items: MenuItem[]): MenuResultGroup[] {
+  const groups = new Map<string, MenuResultGroup>();
+  for (const item of items) {
+    const category = item.category ?? null;
+    const key = category?.id ?? 'uncategorized';
+    const group = groups.get(key) ?? { category, items: [] };
+    group.items.push(item);
+    groups.set(key, group);
+  }
+  return [...groups.values()].sort(
+    (first, second) =>
+      (first.category?.display_order ?? Number.MAX_SAFE_INTEGER) -
+      (second.category?.display_order ?? Number.MAX_SAFE_INTEGER)
+  );
+}
+
+function isHindiOrHinglish(text: string) {
+  return (
+    /[\u0900-\u097f]/.test(text) ||
+    /\b(bhai|mujhe|kuch|batao|dikhao|hai|mein|ka|ke|chahiye|pasand|karna|karo)\b/i.test(text)
+  );
 }
 
 function messageId() {
@@ -361,8 +538,30 @@ function MenuResults({
   );
 }
 
-export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps) {
-  const { addToCart, getQuantity } = useCart();
+function getPreferredSpeechVoice(voices: SpeechVoiceOption[], language: VoiceLanguage) {
+  const exactLocale = voices.filter(
+    (voice) => voice.lang.toLowerCase() === language.toLowerCase()
+  );
+  const sameLanguage = voices.filter((voice) =>
+    voice.lang.toLowerCase().startsWith(language.slice(0, 2))
+  );
+  return (
+    exactLocale.find((voice) => voice.default) ??
+    exactLocale[0] ??
+    sameLanguage.find((voice) => voice.default) ??
+    sameLanguage[0] ??
+    voices.find((voice) => voice.default) ??
+    voices[0]
+  );
+}
+
+export default function BhukkadAssistant({ onOpenChange, currentPage }: BhukkadAssistantProps) {
+  const { addToCart, getQuantity, getTotalItems, getSubtotal, items: cartItems } = useCart();
+  const {
+    isOpen: cafeIsOpen,
+    loading: cafeStatusLoading,
+    error: cafeStatusError,
+  } = useCafeStatus();
   const [isOpen, setIsOpen] = useState(false);
   const [isVoiceModeOpen, setIsVoiceModeOpen] = useState(false);
   const [draft, setDraft] = useState('');
@@ -372,12 +571,27 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
   const [voiceTranscript, setVoiceTranscript] = useState('');
   const [voiceSpeaker, setVoiceSpeaker] = useState<'user' | 'assistant'>('user');
   const [voiceMenuResults, setVoiceMenuResults] = useState<MenuResultGroup[]>([]);
+  const [voiceCallNumber, setVoiceCallNumber] = useState<string | null>(null);
   const [voiceError, setVoiceError] = useState('');
   const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>('en-IN');
+  const [speechVoiceOptions, setSpeechVoiceOptions] = useState<SpeechVoiceOption[]>([]);
+  const [selectedSpeechVoiceIds, setSelectedSpeechVoiceIds] = useState<
+    Partial<Record<VoiceLanguage, string>>
+  >({});
   const messageListRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const messagesRef = useRef(messages);
   const isLoadingRef = useRef(false);
+  const speechVoiceOptionsRef = useRef<SpeechVoiceOption[]>([]);
+  const selectedSpeechVoiceIdsRef = useRef<Partial<Record<VoiceLanguage, string>>>({});
+  const appContextRef = useRef<AssistantAppContext>({
+    currentPage,
+    cartItemCount: getTotalItems(),
+    cartSubtotal: getSubtotal(),
+    cartItems: [],
+    cartItemsTruncated: false,
+    cafeOpen: null,
+  });
   const voiceModeActiveRef = useRef(false);
   const voiceStateRef = useRef<VoiceState>('idle');
   const voiceLanguageRef = useRef<VoiceLanguage>('en-IN');
@@ -405,7 +619,6 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
   const assistantSpokenTextRef = useRef('');
   const echoGuardUntilRef = useRef(0);
   const bargeInAvailableRef = useRef(false);
-  const selectedNativeVoicesRef = useRef<Partial<Record<VoiceLanguage, number>>>({});
   const orbRef = useRef<HTMLDivElement>(null);
 
   const updateVoiceState = (state: VoiceState) => {
@@ -430,9 +643,71 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     setVoiceSpeaker(speaker);
   };
 
+  const updateSpeechVoiceOptions = useCallback((options: SpeechVoiceOption[]) => {
+    speechVoiceOptionsRef.current = options;
+    setSpeechVoiceOptions(options);
+    const nextSelections = { ...selectedSpeechVoiceIdsRef.current };
+    for (const language of ['en-IN', 'hi-IN'] as const) {
+      const currentSelection = nextSelections[language];
+      if (!currentSelection || !options.some((voice) => voice.id === currentSelection)) {
+        const preferred = getPreferredSpeechVoice(options, language);
+        if (preferred) nextSelections[language] = preferred.id;
+        else delete nextSelections[language];
+      }
+    }
+    selectedSpeechVoiceIdsRef.current = nextSelections;
+    setSelectedSpeechVoiceIds(nextSelections);
+  }, []);
+
+  const refreshBrowserSpeechVoices = useCallback(() => {
+    if (!('speechSynthesis' in window)) return;
+    updateSpeechVoiceOptions(
+      window.speechSynthesis.getVoices().map((voice, index) => ({
+        id: `browser:${voice.voiceURI || voice.name}:${voice.lang}:${index}`,
+        name: voice.name,
+        lang: voice.lang,
+        default: voice.default,
+        localService: voice.localService,
+        voiceURI: voice.voiceURI,
+        browserVoice: voice,
+      }))
+    );
+  }, [updateSpeechVoiceOptions]);
+
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  useEffect(() => {
+    appContextRef.current = {
+      currentPage,
+      cartItemCount: getTotalItems(),
+      cartSubtotal: getSubtotal(),
+      cartItems: cartItems.slice(0, 100).map(({ menuItem, quantity }) => ({
+        id: menuItem.id,
+        quantity,
+      })),
+      cartItemsTruncated: cartItems.length > 100,
+      cafeOpen: cafeStatusLoading || cafeStatusError ? null : cafeIsOpen,
+    };
+  }, [
+    cafeIsOpen,
+    cafeStatusError,
+    cafeStatusLoading,
+    cartItems,
+    currentPage,
+    getSubtotal,
+    getTotalItems,
+  ]);
+
+  useEffect(() => {
+    if (Capacitor.isNativePlatform() || !('speechSynthesis' in window)) return;
+    refreshBrowserSpeechVoices();
+    window.speechSynthesis.addEventListener('voiceschanged', refreshBrowserSpeechVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', refreshBrowserSpeechVoices);
+    };
+  }, [refreshBrowserSpeechVoices]);
 
   useEffect(() => {
     messageListRef.current?.scrollTo({
@@ -507,6 +782,313 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     return () => viewport?.removeEventListener('resize', scrollToLatest);
   }, [isOpen]);
 
+  const getLocalAssistantAction = async (
+    text: string,
+    previousMessages: AssistantMessage[]
+  ): Promise<LocalAssistantAction | null> => {
+    if (isCafeContactRequest(text)) {
+      const phone = CAFE_CONTACT.phone.trim();
+      if (!phone) {
+        return {
+          reply: isHindiOrHinglish(text)
+            ? 'Maaf kijiye, Contact section mein cafe ka current phone number available nahi hai.'
+            : 'Sorry, the cafe phone number is not currently available in the Contact details.',
+          callNumber: null,
+        };
+      }
+      return {
+        reply: isHindiOrHinglish(text)
+          ? `Bilkul! Bhukkad Cafe ka number ${formatCafePhoneNumber(phone)} hai. Call Cafe dabao; dialer khulega, aur call tum confirm karoge.`
+          : `Sure! Bhukkad Cafe's number is ${formatCafePhoneNumber(phone)}. Tap Call Cafe to open your dialer; the call only starts if you confirm there.`,
+        callNumber: phone,
+      };
+    }
+
+    if (isOrderTrackingRequest(text)) {
+      return {
+        reply: isHindiOrHinglish(text)
+          ? 'Apne saved orders ke liye Orders section kholo, order card select karo aur Live Track dabao. Vineet ko tumhara private order status directly nahi dikhta.'
+          : 'Open Orders, select your saved order, and tap Live Track for its latest status. Vineet cannot directly see your private order status.',
+      };
+    }
+
+    if (isOrderChangeRequest(text)) {
+      return {
+        reply: isHindiOrHinglish(text)
+          ? 'App mein placed order ko cancel ya edit karne ka option nahi hai, aur maine order mein koi change nahi kiya. Cafe se baat karne ke liye neeche Call Cafe dabao.'
+          : 'The app has no self-service option to cancel or edit a placed order, and I haven’t changed anything. Tap Call Cafe below to contact the cafe.',
+        callNumber: CAFE_CONTACT.phone,
+      };
+    }
+
+    if (isCafeLocationRequest(text)) {
+      const cafeAddress =
+        `${CAFE_CONTACT.addressLine1.replace(/\.$/, '')} ${CAFE_CONTACT.addressLine2}`;
+      return {
+        reply: isHindiOrHinglish(text)
+          ? `Bhukkad Cafe ka address hai ${cafeAddress}.`
+          : `Bhukkad Cafe is at ${cafeAddress}.`,
+      };
+    }
+
+    if (isCafeEmailRequest(text)) {
+      return {
+        reply: isHindiOrHinglish(text)
+          ? `Bhukkad Cafe ka email ${CAFE_CONTACT.email} hai.`
+          : `Bhukkad Cafe’s email is ${CAFE_CONTACT.email}.`,
+      };
+    }
+
+    if (isCafeOverviewRequest(text)) {
+      return {
+        reply: isHindiOrHinglish(text)
+          ? 'Bhukkad Cafe mein Dine In, Takeaway aur Online Delivery available hain. Hamara tagline hai: Good Food. Good Mood.'
+          : 'Bhukkad Cafe offers Dine In, Takeaway, and Online Delivery. Our tagline is “Good Food. Good Mood.”',
+      };
+    }
+
+    if (isCafeHoursOrStatusRequest(text)) {
+      const { cafeOpen } = appContextRef.current;
+      return {
+        reply:
+          cafeOpen === null
+            ? isHindiOrHinglish(text)
+              ? `Main abhi live open status confirm nahi kar pa raha. Listed hours ${CAFE_CONTACT.openingHours} hain; app ka live status checkout par dikh jayega.`
+              : `I can’t confirm the live status right now. The listed hours are ${CAFE_CONTACT.openingHours}; the app’s live status is shown at checkout.`
+            : isHindiOrHinglish(text)
+              ? `App ke live status ke mutabik Bhukkad Cafe abhi ${cafeOpen ? 'open' : 'band'} hai. Listed hours ${CAFE_CONTACT.openingHours} hain.`
+              : `The app’s live status says Bhukkad Cafe is currently ${cafeOpen ? 'open' : 'closed'}. Listed hours are ${CAFE_CONTACT.openingHours}.`,
+      };
+    }
+
+    if (isPaymentHelpRequest(text)) {
+      return {
+        reply: isHindiOrHinglish(text)
+          ? 'Checkout par UPI app ya QR payment choose kar sakte ho; payment ke baad UTR bharna zaroori hai. Cash bhi available hai—delivery order par delivery ke waqt, aur Dine In mein table par.'
+          : 'At checkout, choose a UPI app or QR payment; you must enter the UTR after paying. Cash is also available—on delivery for delivery orders, or at the table for Dine In.',
+      };
+    }
+
+    if (isOrderGuidanceRequest(text)) {
+      const { currentPage, cartItemCount, cafeOpen } = appContextRef.current;
+      const hindi = isHindiOrHinglish(text);
+      if (currentPage === 'confirmation') {
+        return {
+          reply: hindi
+            ? 'Tum Order Confirmation page par ho. Status dekhne ke liye Orders section kholo aur Live Track dabao.'
+            : 'You’re on Order Confirmation. Open Orders and tap Live Track to follow the order status.',
+        };
+      }
+      if (currentPage === 'checkout') {
+        return {
+          reply:
+            cafeOpen === false
+              ? hindi
+                ? 'Tum Checkout par ho, lekin cafe abhi band hai aur orders accept nahi kar raha. Cart safe rahega; cafe dobara khulne par checkout complete karna.'
+                : 'You’re at Checkout, but the cafe is currently closed and not accepting orders. Your cart stays saved; finish checkout when it reopens.'
+              : hindi
+                ? 'Tum Checkout par ho. Pehle naam aur mobile number bharo, Delivery/Takeaway/Dine In choose karo aur zaroori address ya table details do. Phir UPI/QR par payment karke UTR enter karo, ya cash choose karke Place Order dabao. Confirmation tabhi aayegi jab app order accept karega.'
+                : 'You’re at Checkout. Enter your name and mobile, choose Delivery, Takeaway, or Dine In, and fill the required address or table details. Then pay by UPI/QR and enter the UTR, or choose cash, and tap Place Order. The app confirms only after the backend accepts it.',
+        };
+      }
+      if (currentPage === 'cart') {
+        return {
+          reply:
+            cartItemCount === 0
+              ? hindi
+                ? 'Cart abhi empty hai. Menu kholo, available item par Add dabao, phir Cart mein lautkar checkout shuru karo.'
+                : 'Your cart is empty. Open Menu, tap Add on an available item, then return to Cart to start checkout.'
+              : cafeOpen === false
+                ? hindi
+                  ? `Cart mein ${cartItemCount} items hain, lekin cafe abhi band hai; checkout dobara khulne tak disabled rahega.`
+                  : `Your cart has ${cartItemCount} items, but the cafe is currently closed, so checkout is disabled until it reopens.`
+                : hindi
+                  ? `Tumhare Cart mein ${cartItemCount} items hain. Quantity check karo, phir Proceed to Checkout dabao.`
+                  : `Your Cart has ${cartItemCount} items. Review the quantities, then tap Proceed to Checkout.`,
+        };
+      }
+      if (currentPage === 'orders') {
+        return {
+          reply: hindi
+            ? 'Naya order shuru karne ke liye Menu kholo, available items par Add dabao, phir Cart se Checkout par jao.'
+            : 'To start a new order, open Menu, add available items, then go to Checkout from Cart.',
+        };
+      }
+      if (cafeOpen === false) {
+        return {
+          reply: hindi
+            ? 'Menu se items browse karke Cart mein save kar sakte ho, lekin Bhukkad Cafe abhi band hai aur checkout paused hai. Khulne par Cart se order complete karna.'
+            : 'You can browse the Menu and save items in Cart, but Bhukkad Cafe is currently closed and checkout is paused. Complete checkout from Cart when it reopens.',
+        };
+      }
+      return {
+        reply: hindi
+          ? 'Bilkul! Menu kholo aur available items par Add dabao. Cart mein quantity review karke Proceed to Checkout chuno. Naam aur mobile number bharo, Delivery/Takeaway/Dine In select karo aur zaroori address ya table details do. UPI/QR choose karoge toh payment ke baad UTR enter karo; ya cash choose karo. Place Order dabao—app backend se confirmation milne ke baad hi order confirm karega.'
+          : 'Sure! Open Menu and tap Add on available items. Review quantities in Cart, then choose Proceed to Checkout. Enter your name and mobile, choose Delivery, Takeaway, or Dine In, and provide the required address or table details. Pay by UPI/QR and enter the UTR, or choose cash. Tap Place Order; the app confirms only after the backend accepts it.',
+      };
+    }
+
+    if (!isAddToCartRequest(text)) return null;
+
+    const requestedQuantity = getRequestedAddQuantity(text);
+    if (requestedQuantity === null) {
+      return {
+        reply: isHindiOrHinglish(text)
+          ? 'Main ek baar mein 99 tak add kar sakta hoon. Kitni quantity chahiye?'
+          : 'I can add up to 99 at a time. What quantity would you like?',
+      };
+    }
+
+    let menuItems: MenuItem[];
+    try {
+      menuItems = await fetchMenuItems(true);
+    } catch (error) {
+      console.error('Vineet could not verify the live menu for a cart request.', {
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+      return {
+        reply: isHindiOrHinglish(text)
+          ? 'Main abhi live menu verify nahi kar pa raha, isliye item cart mein add nahi kiya. Thodi der baad try karo.'
+          : 'I can’t verify the live menu right now, so I haven’t added anything. Please try again shortly.',
+      };
+    }
+
+    const normalizedRequest = normalizeAssistantText(text);
+    const namedMatches = menuItems.filter((item) => {
+      const normalizedName = normalizeAssistantText(item.name);
+      return normalizedName.length >= 3 && normalizedRequest.includes(normalizedName);
+    });
+    const longestMatchLength = Math.max(
+      0,
+      ...namedMatches.map((item) => normalizeAssistantText(item.name).length)
+    );
+    const exactNameMatches = namedMatches.filter(
+      (item) => normalizeAssistantText(item.name).length === longestMatchLength
+    );
+
+    if (exactNameMatches.length === 1) {
+      const item = exactNameMatches[0];
+      if (!item.is_available) {
+        const alternatives = menuItems.filter(
+          (candidate) =>
+            candidate.is_available &&
+            candidate.id !== item.id &&
+            candidate.category_id === item.category_id
+        );
+        return {
+          reply: isHindiOrHinglish(text)
+            ? `${item.name} abhi available nahi hai, isliye maine use cart mein add nahi kiya. Yeh available alternatives dekh lo.`
+            : `${item.name} is currently unavailable, so I haven’t added it. Here are available alternatives from the same category.`,
+          menuResults: groupMenuItems(alternatives.slice(0, 8)),
+        };
+      }
+
+      try {
+        addToCart(item, requestedQuantity);
+      } catch (error) {
+        console.error('Vineet could not add a verified menu item to the cart.', {
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        });
+        return {
+          reply: isHindiOrHinglish(text)
+            ? 'Item cart mein add nahi ho paya. Please Cart check karke dobara try karo.'
+            : 'I couldn’t add that item to your cart. Please check your cart and try again.',
+        };
+      }
+      const closedNote =
+        appContextRef.current.cafeOpen === false
+          ? isHindiOrHinglish(text)
+            ? ' Cafe abhi band hai, isliye checkout phir khulne tak paused rahega.'
+            : ' The cafe is currently closed, so checkout is paused until it reopens.'
+          : '';
+      return {
+        reply: isHindiOrHinglish(text)
+          ? `Ho gaya! ${item.name} ki ${requestedQuantity} quantity cart mein add kar di.${closedNote}`
+          : `Done! I’ve added ${requestedQuantity} × ${item.name} to your cart.${closedNote}`,
+      };
+    }
+
+    if (exactNameMatches.length > 1) {
+      return {
+        reply: isHindiOrHinglish(text)
+          ? 'Is naam ke multiple items mile. Sahi item choose karne ke liye list dekho.'
+          : 'I found more than one item with that name. Please choose the right one from the list.',
+        menuResults: groupMenuItems(exactNameMatches),
+      };
+    }
+
+    const mentionsPreviousItem =
+      /\b(?:that|this|it|one|same)\b|(?:वही|उसको|इसे|इसे ही)/i.test(text);
+    const previousAssistantMessage = [...previousMessages]
+      .reverse()
+      .find((message) => message.role === 'assistant');
+    if (mentionsPreviousItem && previousAssistantMessage?.menuResults) {
+      const previousIds = new Set(
+        previousAssistantMessage.menuResults.flatMap((group) => group.items.map((item) => item.id))
+      );
+      const previousChoices = menuItems.filter(
+        (item) => item.is_available && previousIds.has(item.id)
+      );
+      if (previousChoices.length === 1) {
+        try {
+          addToCart(previousChoices[0], requestedQuantity);
+        } catch (error) {
+          console.error('Vineet could not add a verified menu item to the cart.', {
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          });
+          return {
+            reply: isHindiOrHinglish(text)
+              ? 'Item cart mein add nahi ho paya. Please Cart check karke dobara try karo.'
+              : 'I couldn’t add that item to your cart. Please check your cart and try again.',
+          };
+        }
+        return {
+          reply: isHindiOrHinglish(text)
+            ? `Ho gaya! ${previousChoices[0].name} cart mein add kar diya.`
+            : `Done! I’ve added ${previousChoices[0].name} to your cart.`,
+        };
+      }
+      if (previousChoices.length > 1) {
+        return {
+          reply: isHindiOrHinglish(text)
+            ? 'Pichhli list mein kuch options the. Kaunsa item add karun?'
+            : 'There were a few options in the last list. Which one would you like me to add?',
+          menuResults: groupMenuItems(previousChoices),
+        };
+      }
+    }
+
+    const requestWords = new Set(normalizedRequest.split(' '));
+    const categories = new Map(
+      menuItems
+        .filter((item) => item.category)
+        .map((item) => [item.category!.id, item.category!.name])
+    );
+    const categoryMatches = menuItems.filter((item) => {
+      if (!item.is_available || !item.category_id) return false;
+      const categoryName = categories.get(item.category_id);
+      if (!categoryName) return false;
+      const categoryWords = normalizeAssistantText(categoryName).split(' ');
+      return categoryWords.every((word) =>
+        [...requestWords].some((requestWord) => requestWord === word || requestWord === word.replace(/s$/, ''))
+      );
+    });
+    if (categoryMatches.length > 0) {
+      return {
+        reply: isHindiOrHinglish(text)
+          ? 'Mujhe is category mein kuch options mile. Kisi item ke saamne + dabao, ya exact naam batao.'
+          : 'I found a few options in that category. Tap + on one, or tell me its exact name.',
+        menuResults: groupMenuItems(categoryMatches.slice(0, 8)),
+      };
+    }
+
+    return {
+      reply: isHindiOrHinglish(text)
+        ? 'Mujhe current menu mein is exact naam ka item nahi mila, isliye maine kuch add nahi kiya. Menu mein dikhne wala exact naam batao.'
+        : 'I couldn’t find that exact name in the current menu, so I haven’t added anything. Tell me the item name as it appears in the Menu.',
+    };
+  };
+
   const sendMessage = async (
     text: string,
     options: SendMessageOptions = {}
@@ -514,23 +1096,44 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     const content = text.trim();
     if (!content || isLoadingRef.current) return null;
 
+    const previousMessages = messagesRef.current;
     const userMessage: AssistantMessage = {
       id: messageId(),
       role: 'user',
       content,
     };
-    const nextMessages = [...messagesRef.current, userMessage];
+    const nextMessages = [...previousMessages, userMessage];
     updateMessages(() => nextMessages);
     setDraft('');
     setChatLoading(true);
 
     try {
+      const localAction = await getLocalAssistantAction(content, previousMessages);
+      if (localAction) {
+        updateMessages((current) => [
+          ...current,
+          {
+            id: messageId(),
+            role: 'assistant',
+            content: localAction.reply,
+            ...(localAction.menuResults ? { menuResults: localAction.menuResults } : {}),
+            ...(localAction.callNumber ? { callNumber: localAction.callNumber } : {}),
+          },
+        ]);
+        options.onMenuResults?.(localAction.menuResults ?? []);
+        if (localAction.callNumber !== undefined) {
+          options.onCallNumber?.(localAction.callNumber);
+        }
+        return localAction.reply;
+      }
+
       const { data, error } = await supabase.functions.invoke('bhukkad-ai', {
         body: {
           messages: nextMessages.map(({ role, content: messageContent }) => ({
             role,
             content: messageContent,
           })),
+          appContext: appContextRef.current,
           ...(options.voiceMode ? { voiceMode: true, stream: true } : {}),
         },
       });
@@ -720,23 +1323,22 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
   const selectNativeTtsVoices = async () => {
     try {
       const { voices } = await TextToSpeech.getSupportedVoices();
-      for (const language of ['en-IN', 'hi-IN'] as const) {
-        const locale = language.toLowerCase();
-        const languageCode = locale.slice(0, 2);
-        const matching = voices
-          .map((voice, index) => ({ voice: voice as AvailableSpeechVoice, index }))
-          .filter(({ voice }) => voice.lang.toLowerCase().startsWith(languageCode));
-        const preferred =
-          matching.find(({ voice }) => /(?:^|[-_ ])male(?:$|[-_ ])/i.test(`${voice.name} ${voice.voiceURI}`)) ??
-          matching.find(({ voice }) => voice.lang.toLowerCase() === locale && !voice.localService) ??
-          matching.find(({ voice }) => voice.lang.toLowerCase() === locale) ??
-          matching[0];
-        if (preferred) selectedNativeVoicesRef.current[language] = preferred.index;
-      }
+      updateSpeechVoiceOptions(
+        voices.map((voice: NativeSpeechVoice, index) => ({
+          id: `native:${index}:${voice.voiceURI || voice.name}`,
+          name: voice.name,
+          lang: voice.lang,
+          default: voice.default,
+          localService: voice.localService,
+          voiceURI: voice.voiceURI,
+          nativeIndex: index,
+        }))
+      );
     } catch (error) {
       console.info('Vineet will use the default device voice.', {
         errorName: error instanceof Error ? error.name : 'UnknownError',
       });
+      updateSpeechVoiceOptions([]);
     }
   };
 
@@ -745,16 +1347,24 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
 
   const speakChunk = async (text: string) => {
     const language = getSpeechLanguage(text);
+    const selectedVoiceId = selectedSpeechVoiceIdsRef.current[language];
+    const voice =
+      speechVoiceOptionsRef.current.find((candidate) => candidate.id === selectedVoiceId) ??
+      getPreferredSpeechVoice(speechVoiceOptionsRef.current, language);
+    const speechLanguage = voice?.lang || language;
+    const cleanText = cleanSpokenText(text);
+    if (!cleanText) return;
+    const trimmedText = cleanText.trim();
+    const rate = /[!?؟]$/.test(trimmedText) ? 0.99 : 0.96;
 
     if (Capacitor.isNativePlatform()) {
-      const voiceIndex = selectedNativeVoicesRef.current[language];
       await TextToSpeech.speak({
-        text,
-        lang: language,
-        rate: 0.96,
-        pitch: 0.92,
+        text: cleanText,
+        lang: speechLanguage,
+        rate,
+        pitch: 1,
         volume: 1,
-        ...(voiceIndex === undefined ? {} : { voice: voiceIndex }),
+        ...(voice?.nativeIndex === undefined ? {} : { voice: voice.nativeIndex }),
         queueStrategy: QueueStrategy.Add,
       });
       return;
@@ -764,19 +1374,11 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
       throw new Error('Voice playback is not supported in this browser.');
     }
 
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = language;
-    const browserVoices = window.speechSynthesis.getVoices();
-    const matchingVoices = browserVoices.filter((voice) =>
-      voice.lang.toLowerCase().startsWith(language.slice(0, 2))
-    );
-    utterance.voice =
-      matchingVoices.find((voice) => /(?:^|[-_ ])male(?:$|[-_ ])/i.test(`${voice.name} ${voice.voiceURI}`)) ??
-      matchingVoices.find((voice) => voice.lang.toLowerCase() === language.toLowerCase()) ??
-      matchingVoices[0] ??
-      null;
-    utterance.rate = 0.96;
-    utterance.pitch = 0.92;
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.lang = speechLanguage;
+    utterance.voice = voice?.browserVoice ?? null;
+    utterance.rate = rate;
+    utterance.pitch = 1;
 
     await new Promise<void>((resolve, reject) => {
       let completed = false;
@@ -937,6 +1539,7 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     processingVoiceRef.current = true;
     setVoiceTranscriptText(content, 'user');
     setVoiceMenuResults([]);
+    setVoiceCallNumber(null);
     setVoiceError('');
     updateVoiceState('processing');
     assistantSpokenTextRef.current = '';
@@ -948,6 +1551,7 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     let bargeInMonitorStarted = false;
     let playbackError: unknown = null;
     const playbackPromises: Promise<void>[] = [];
+    let playbackTail: Promise<void> = Promise.resolve();
 
     const queueSpeech = (chunk: string) => {
       if (!chunk || !voiceModeActiveRef.current || turnId !== voiceTurnIdRef.current) return;
@@ -958,14 +1562,25 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
         bargeInMonitorStarted = true;
         void startBargeInMonitor(turnId);
       }
-      playbackPromises.push(
-        speakChunk(chunk).catch((error: unknown) => {
+      playbackTail = playbackTail.then(async () => {
+        if (!voiceModeActiveRef.current || turnId !== voiceTurnIdRef.current) return;
+        try {
+          await speakChunk(chunk);
+          if (
+            voiceModeActiveRef.current &&
+            turnId === voiceTurnIdRef.current &&
+            /[.!?।]$/.test(chunk)
+          ) {
+            await new Promise((resolve) => window.setTimeout(resolve, 180));
+          }
+        } catch (error) {
           if (voiceModeActiveRef.current && turnId === voiceTurnIdRef.current) playbackError = error;
           console.warn('Vineet speech playback failed', {
             errorName: error instanceof Error ? error.name : 'UnknownError',
           });
-        })
-      );
+        }
+      });
+      playbackPromises.push(playbackTail);
     };
 
     try {
@@ -976,6 +1591,7 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
           speechStreamReaderRef.current = reader;
         },
         onMenuResults: setVoiceMenuResults,
+        onCallNumber: setVoiceCallNumber,
         onReplyChunk: (chunk) => {
           if (turnId !== voiceTurnIdRef.current || abortController.signal.aborted) return;
           speechBuffer += chunk;
@@ -1259,8 +1875,8 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
 
     try {
       await requestScreenWakeLock();
-      await selectNativeTtsVoices();
       if (Capacitor.isNativePlatform()) {
+        await selectNativeTtsVoices();
         const { available } = await SpeechRecognition.available();
         if (!available) throw new Error('VOICE_RECOGNITION_UNAVAILABLE');
         let permissions = await SpeechRecognition.checkPermissions();
@@ -1270,6 +1886,7 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
         if (permissions.speechRecognition !== 'granted') throw new Error('MIC_PERMISSION_DENIED');
         nativeVoiceReadyRef.current = true;
       } else {
+        refreshBrowserSpeechVoices();
         const browserWindow = window as BrowserRecognitionWindow;
         if (!browserWindow.SpeechRecognition && !browserWindow.webkitSpeechRecognition) {
           throw new Error('VOICE_RECOGNITION_UNAVAILABLE');
@@ -1317,6 +1934,15 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     } else if (browserRecognitionRef.current) {
       browserRecognitionRef.current.stop();
     }
+  };
+
+  const selectSpeechVoice = (voiceId: string) => {
+    const nextSelections = {
+      ...selectedSpeechVoiceIdsRef.current,
+      [voiceLanguage]: voiceId,
+    };
+    selectedSpeechVoiceIdsRef.current = nextSelections;
+    setSelectedSpeechVoiceIds(nextSelections);
   };
 
   const endVoiceSession = () => {
@@ -1403,6 +2029,14 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
       void sendMessage(draft);
     }
   };
+
+  const matchingSpeechVoices = speechVoiceOptions.filter((voice) =>
+    voice.lang.toLowerCase().startsWith(voiceLanguage.slice(0, 2))
+  );
+  const speechVoicesForSelection =
+    matchingSpeechVoices.length > 0 ? matchingSpeechVoices : speechVoiceOptions;
+  const selectedSpeechVoiceId =
+    selectedSpeechVoiceIds[voiceLanguage] ?? speechVoicesForSelection[0]?.id ?? '';
 
   return (
     <>
@@ -1513,6 +2147,21 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
                       onAdd={addToCart}
                       getQuantity={getQuantity}
                     />
+                  )}
+                  {message.callNumber && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cream-400/25 bg-charcoal-900/70 p-3">
+                      <span className="flex items-center gap-2 text-sm font-medium text-cream-200">
+                        <Phone size={16} className="text-cream-400" />
+                        {formatCafePhoneNumber(message.callNumber)}
+                      </span>
+                      <a
+                        href={`tel:${message.callNumber}`}
+                        className="inline-flex min-h-10 items-center gap-2 rounded-full bg-cream-400 px-4 text-xs font-bold text-charcoal-950 transition-colors hover:bg-cream-300"
+                      >
+                        <Phone size={14} />
+                        Call Cafe
+                      </a>
+                    </div>
                   )}
                 </div>
               </div>
@@ -1698,6 +2347,21 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
                 </p>
               </div>
             )}
+            {voiceCallNumber && (
+              <div className="mt-4 flex w-full max-w-xl flex-wrap items-center justify-between gap-3 rounded-2xl border border-cream-400/25 bg-charcoal-900/80 p-4 text-left">
+                <span className="flex items-center gap-2 text-sm font-medium text-cream-200">
+                  <Phone size={17} className="text-cream-400" />
+                  {formatCafePhoneNumber(voiceCallNumber)}
+                </span>
+                <a
+                  href={`tel:${voiceCallNumber}`}
+                  className="inline-flex min-h-11 items-center gap-2 rounded-full bg-cream-400 px-5 text-sm font-bold text-charcoal-950 transition-colors hover:bg-cream-300"
+                >
+                  <Phone size={15} />
+                  Call Cafe
+                </a>
+              </div>
+            )}
             {voiceMenuResults.length > 0 && (
               <div className="mt-4 w-full max-w-xl text-left">
                 <MenuResults
@@ -1738,6 +2402,29 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
                 हिन्दी
               </button>
             </div>
+            <label className="mb-4 flex w-full max-w-sm flex-col gap-1.5 text-left text-xs text-charcoal-300">
+              Installed system voice for {voiceLanguage === 'hi-IN' ? 'Hindi' : 'English'}
+              <select
+                value={selectedSpeechVoiceId}
+                onChange={(event) => selectSpeechVoice(event.target.value)}
+                disabled={speechVoicesForSelection.length === 0}
+                className="min-h-11 w-full rounded-xl border border-charcoal-700 bg-charcoal-900 px-3 text-sm text-cream-100 outline-none focus:border-cream-400/60 disabled:opacity-60"
+                aria-label={`Select an installed ${voiceLanguage === 'hi-IN' ? 'Hindi' : 'English'} voice`}
+              >
+                {speechVoicesForSelection.length === 0 ? (
+                  <option value="">Use device default voice</option>
+                ) : (
+                  speechVoicesForSelection.map((voice) => (
+                    <option key={voice.id} value={voice.id}>
+                      {voice.name} ({voice.lang}){voice.default ? ' · system default' : ''}
+                    </option>
+                  ))
+                )}
+              </select>
+              <span className="text-[10px] text-charcoal-400">
+                Vineet chooses English or Hindi speech from each reply and falls back to the best installed system voice.
+              </span>
+            </label>
             {voiceState === 'error' && (
               <button
                 type="button"

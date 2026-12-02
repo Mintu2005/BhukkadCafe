@@ -138,7 +138,7 @@ function App() {
           onGoToCart={() => handleNavigate('cart')}
         />
 
-        <BhukkadAssistant onOpenChange={setIsAssistantOpen} />
+        <BhukkadAssistant onOpenChange={setIsAssistantOpen} currentPage={page} />
 
         {/* Bottom navigation (mobile only) */}
         {!isAssistantOpen && <BottomNav currentPage={navPage} onNavigate={handleNavigate} />}

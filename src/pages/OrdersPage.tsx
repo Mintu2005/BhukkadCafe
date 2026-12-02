@@ -32,6 +32,7 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import { getWhatsAppUrl } from '@/lib/whatsapp';
+import { CAFE_CONTACT } from '@/lib/cafe-contact';
 
 interface OrdersPageProps {
   onNavigate: (page: PageId, params?: Record<string, unknown>) => void;
@@ -427,7 +428,7 @@ function TrackOrderView({
               📱 WhatsApp Receipt
             </button>
             <a
-              href="tel:+918544723922"
+              href={`tel:${CAFE_CONTACT.phone}`}
               className="bg-charcoal-900 hover:bg-charcoal-700 text-cream-200 font-medium text-xs py-2.5 px-3 rounded-xl border border-charcoal-700 transition-colors flex items-center justify-center gap-1.5"
             >
               <Phone size={13} className="text-cream-400" />
