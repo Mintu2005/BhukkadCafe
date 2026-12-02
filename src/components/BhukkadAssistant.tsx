@@ -1,12 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
-  Bot,
   Check,
-  ChevronDown,
-  MessageCircle,
   Plus,
   Send,
-  Sparkles,
   Trash2,
   User,
   X,
@@ -15,6 +11,7 @@ import { useCart } from '@/lib/cart-context';
 import { getOptimizedImageUrl } from '@/lib/image-utils';
 import { supabase } from '@/lib/supabase';
 import type { Category, MenuItem } from '@/lib/types';
+import vineetAvatar from '../../images/ai.jpeg';
 
 interface MenuResultGroup {
   category: Category | null;
@@ -39,6 +36,14 @@ const suggestedQuestions = [
   'Bhai kuch spicy suggest karo',
   'Mujhe vegetarian options batao',
 ];
+
+function VineetAvatar({ className, alt = '' }: { className: string; alt?: string }) {
+  return <img src={vineetAvatar} alt={alt} className={className} />;
+}
+
+interface BhukkadAssistantProps {
+  onOpenChange: (open: boolean) => void;
+}
 
 function messageId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -74,31 +79,31 @@ async function getAssistantFailureMessage(error: unknown): Promise<string> {
     }
   }
 
-  console.error('Bhukkad AI request failed', diagnostics);
+  console.error('Vineet assistant request failed', diagnostics);
 
   if (context instanceof Response && context.status === 413) {
-    return 'This AI request had too much chat or menu context. Please shorten your message or start a new conversation.';
+    return 'This request had too much chat or menu context. Please shorten your message or start a new conversation.';
   }
   if (code === 'credit_balance_exhausted' || upstreamType === 'insufficient_quota') {
-    return "Bhukkad AI is temporarily unavailable because the cafe's AI service needs more credits. You can still browse the menu; please try again later.";
+    return "Vineet is temporarily unavailable because the cafe's AI service needs more credits. You can still browse the menu; please try again later.";
   }
   if (
     code === 'rate_limit_exceeded' ||
     (context instanceof Response && context.status === 429) ||
     upstreamStatus === 429
   ) {
-    return 'Bhukkad AI is receiving too many requests right now. Please try again in a moment.';
+    return 'Vineet is receiving too many requests right now. Please try again in a moment.';
   }
   if (code === 'invalid_api_key' || (context instanceof Response && context.status === 401)) {
-    return 'Bhukkad AI is temporarily unavailable because its service configuration needs attention. Please try again later.';
+    return 'Vineet is temporarily unavailable because its service configuration needs attention. Please try again later.';
   }
   if (context instanceof Response && context.status === 503) {
-    return 'Bhukkad AI is not fully configured yet. Please try again later.';
+    return 'Vineet is not fully configured yet. Please try again later.';
   }
   if (error instanceof Error && error.name === 'FunctionsFetchError') {
-    return 'I could not reach Bhukkad AI. Please check your connection and try again.';
+    return 'I could not reach Vineet just now. Please check your connection and try again.';
   }
-  return 'Bhukkad AI could not complete that request. Please try again shortly.';
+  return 'Vineet could not complete that request. Please try again shortly.';
 }
 
 function MenuResults({
@@ -169,7 +174,7 @@ function MenuResults({
   );
 }
 
-export default function BhukkadAssistant() {
+export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps) {
   const { addToCart, getQuantity } = useCart();
   const [isOpen, setIsOpen] = useState(false);
   const [draft, setDraft] = useState('');
@@ -186,7 +191,69 @@ export default function BhukkadAssistant() {
   }, [messages, isLoading, isOpen]);
 
   useEffect(() => {
-    if (isOpen) inputRef.current?.focus();
+    onOpenChange(isOpen);
+  }, [isOpen, onOpenChange]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const rootStyle = document.documentElement.style;
+    const previousHeight = rootStyle.getPropertyValue('--bhukkad-ai-viewport-height');
+    const previousTop = rootStyle.getPropertyValue('--bhukkad-ai-viewport-top');
+    const previousRootOverflow = rootStyle.overflow;
+    const previousOverflow = document.body.style.overflow;
+    const viewport = window.visualViewport;
+    const updateViewport = () => {
+      rootStyle.setProperty(
+        '--bhukkad-ai-viewport-height',
+        `${viewport?.height ?? window.innerHeight}px`
+      );
+      rootStyle.setProperty('--bhukkad-ai-viewport-top', `${viewport?.offsetTop ?? 0}px`);
+    };
+
+    rootStyle.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+    updateViewport();
+    window.addEventListener('resize', updateViewport);
+    viewport?.addEventListener('resize', updateViewport);
+    viewport?.addEventListener('scroll', updateViewport);
+
+    return () => {
+      window.removeEventListener('resize', updateViewport);
+      viewport?.removeEventListener('resize', updateViewport);
+      viewport?.removeEventListener('scroll', updateViewport);
+      rootStyle.overflow = previousRootOverflow;
+      document.body.style.overflow = previousOverflow;
+      if (previousHeight) {
+        rootStyle.setProperty('--bhukkad-ai-viewport-height', previousHeight);
+      } else {
+        rootStyle.removeProperty('--bhukkad-ai-viewport-height');
+      }
+      if (previousTop) {
+        rootStyle.setProperty('--bhukkad-ai-viewport-top', previousTop);
+      } else {
+        rootStyle.removeProperty('--bhukkad-ai-viewport-top');
+      }
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen && window.matchMedia('(min-width: 768px)').matches) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const viewport = window.visualViewport;
+    const scrollToLatest = () => {
+      const messageList = messageListRef.current;
+      messageList?.scrollTo({ top: messageList.scrollHeight, behavior: 'smooth' });
+    };
+
+    viewport?.addEventListener('resize', scrollToLatest);
+    return () => viewport?.removeEventListener('resize', scrollToLatest);
   }, [isOpen]);
 
   const sendMessage = async (text: string) => {
@@ -263,20 +330,28 @@ export default function BhukkadAssistant() {
   };
 
   return (
-    <div className="fixed bottom-32 right-4 z-50 md:bottom-6 md:right-6">
+    <div
+      className={`fixed z-[60] ${
+        isOpen
+          ? 'bhukkad-ai-open inset-x-0 md:inset-auto md:bottom-6 md:right-6'
+          : 'bottom-32 right-4 md:bottom-6 md:right-6'
+      }`}
+    >
       {isOpen && (
         <section
-          aria-label="Bhukkad AI chat"
-          className="absolute bottom-16 right-0 flex w-[min(400px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-charcoal-700 bg-charcoal-800 shadow-2xl shadow-black/50 animate-scale-in"
-          style={{ height: 'min(680px, calc(100dvh - 13rem))' }}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Vineet chat"
+          className="absolute inset-0 flex min-h-0 flex-col overflow-hidden bg-charcoal-900 bhukkad-chat-safe-area md:inset-auto md:bottom-16 md:right-0 md:h-[min(680px,calc(100dvh-7rem))] md:w-[min(400px,calc(100vw-2rem))] md:rounded-2xl md:border md:border-charcoal-700 md:bg-charcoal-800 md:shadow-2xl md:shadow-black/50 md:animate-scale-in"
         >
-          <header className="flex shrink-0 items-center gap-3 border-b border-charcoal-700 bg-charcoal-900/90 px-4 py-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-cream-400 text-charcoal-900">
-              <Sparkles size={20} />
-            </div>
+          <header className="flex shrink-0 items-center gap-3 border-b border-charcoal-700 bg-charcoal-950/95 px-4 py-3">
+            <VineetAvatar
+              alt="Vineet, your personal food assistant"
+              className="h-11 w-11 shrink-0 rounded-full border border-cream-400/60 bg-charcoal-800 object-cover shadow-md shadow-black/30"
+            />
             <div className="min-w-0 flex-1">
-              <h2 className="font-heading text-sm font-bold text-cream-50">Bhukkad AI</h2>
-              <p className="text-xs text-charcoal-300">Your Personal Food Buddy</p>
+              <h2 className="font-heading text-base font-semibold leading-tight text-cream-50">Vineet</h2>
+              <p className="mt-0.5 text-xs text-charcoal-300">Your Personal Food Buddy</p>
             </div>
             <button
               type="button"
@@ -284,34 +359,34 @@ export default function BhukkadAssistant() {
               disabled={isLoading || messages.length === 0}
               aria-label="Clear conversation"
               title="Clear conversation"
-              className="flex h-9 w-9 items-center justify-center rounded-full text-charcoal-300 transition-colors hover:bg-charcoal-800 hover:text-cream-50 disabled:opacity-40"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-charcoal-300 transition-colors hover:bg-charcoal-800 hover:text-cream-50 disabled:opacity-40"
             >
               <Trash2 size={16} />
             </button>
             <button
               type="button"
               onClick={() => setIsOpen(false)}
-              aria-label="Minimize chat"
-              title="Minimize chat"
-              className="flex h-9 w-9 items-center justify-center rounded-full text-charcoal-300 transition-colors hover:bg-charcoal-800 hover:text-cream-50"
+              aria-label="Close Vineet"
+              title="Close chat"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-charcoal-300 transition-colors hover:bg-charcoal-800 hover:text-cream-50"
             >
-              <ChevronDown size={20} />
+              <X size={20} />
             </button>
           </header>
 
           <div
             ref={messageListRef}
-            className="min-h-0 flex-1 space-y-4 overflow-y-auto px-3 py-4 sm:px-4"
+            className={`min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 sm:px-5 ${
+              messages.length === 0 ? 'flex flex-col justify-center' : 'space-y-4'
+            }`}
             aria-live="polite"
           >
             <div className="flex items-start gap-2">
-              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-cream-400/15 text-cream-400">
-                <Bot size={16} />
-              </div>
-              <div className="max-w-[88%] rounded-2xl rounded-tl-sm bg-charcoal-700 px-3 py-2.5 text-sm leading-relaxed text-cream-50">
-                Hey! I’m Bhukkad AI, your personal food buddy. I can explore our full menu, find
-                something within your budget, or help you pick your next favourite. What sounds
-                good?
+              <VineetAvatar className="mt-1 h-8 w-8 shrink-0 rounded-full border border-cream-400/40 object-cover" />
+              <div className="max-w-[88%] rounded-2xl rounded-tl-sm border border-charcoal-600 bg-charcoal-800 px-3.5 py-3 text-sm leading-relaxed text-cream-50">
+                Hi, I’m Vineet, your personal food buddy at Bhukkad Cafe. I can help you explore
+                the menu, find something for your budget, or choose something delicious. What are
+                you craving?
                 {messages.length === 0 && (
                   <div className="mt-3 flex flex-wrap gap-2">
                     {suggestedQuestions.map((question) => (
@@ -320,7 +395,7 @@ export default function BhukkadAssistant() {
                         type="button"
                         disabled={isLoading}
                         onClick={() => void sendMessage(question)}
-                        className="rounded-full border border-charcoal-500 px-2.5 py-1.5 text-left text-[11px] leading-snug text-cream-200 transition-colors hover:border-cream-500 hover:bg-charcoal-600 disabled:opacity-50"
+                        className="rounded-full border border-charcoal-500 bg-charcoal-900/60 px-3 py-2 text-left text-xs leading-snug text-cream-200 transition-colors hover:border-cream-500 hover:bg-charcoal-600 disabled:opacity-50"
                       >
                         {question}
                       </button>
@@ -339,16 +414,20 @@ export default function BhukkadAssistant() {
                   className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${
                     message.role === 'user'
                       ? 'bg-rust-500/20 text-rust-300'
-                      : 'bg-cream-400/15 text-cream-400'
+                      : ''
                   }`}
                 >
-                  {message.role === 'user' ? <User size={15} /> : <Sparkles size={15} />}
+                  {message.role === 'user' ? (
+                    <User size={15} />
+                  ) : (
+                    <VineetAvatar className="h-7 w-7 rounded-full border border-cream-400/40 object-cover" />
+                  )}
                 </div>
                 <div
                   className={`max-w-[88%] rounded-2xl px-3 py-2.5 text-sm leading-relaxed ${
                     message.role === 'user'
-                      ? 'rounded-tr-sm bg-cream-500 text-charcoal-950'
-                      : 'rounded-tl-sm bg-charcoal-700 text-cream-50'
+                      ? 'rounded-tr-sm bg-cream-500 px-3.5 py-3 text-charcoal-950'
+                      : 'rounded-tl-sm border border-charcoal-600 bg-charcoal-800 px-3.5 py-3 text-cream-50'
                   }`}
                 >
                   <p className="whitespace-pre-wrap break-words">{message.content}</p>
@@ -364,10 +443,8 @@ export default function BhukkadAssistant() {
             ))}
 
             {isLoading && (
-              <div className="flex items-start gap-2" role="status" aria-label="Bhukkad AI is typing">
-                <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-cream-400/15 text-cream-400">
-                  <Sparkles size={15} />
-                </div>
+              <div className="flex items-start gap-2" role="status" aria-label="Vineet is typing">
+                <VineetAvatar className="mt-1 h-8 w-8 shrink-0 rounded-full border border-cream-400/40 object-cover" />
                 <div className="flex items-center gap-1.5 rounded-2xl rounded-tl-sm bg-charcoal-700 px-4 py-3">
                   {[0, 1, 2].map((dot) => (
                     <span
@@ -381,26 +458,26 @@ export default function BhukkadAssistant() {
             )}
           </div>
 
-          <form onSubmit={handleSubmit} className="shrink-0 border-t border-charcoal-700 p-3">
+          <form onSubmit={handleSubmit} className="shrink-0 border-t border-charcoal-700 bg-charcoal-950/70 px-4 pb-3 pt-3 sm:px-5">
             <div className="flex items-end gap-2 rounded-2xl border border-charcoal-600 bg-charcoal-900 px-3 py-2 focus-within:border-cream-500/70">
               <textarea
                 ref={inputRef}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={handleInputKeyDown}
-                placeholder="Ask me about the menu..."
-                aria-label="Message Bhukkad AI"
+                placeholder="Ask Vineet about the menu..."
+                aria-label="Message Vineet"
                 rows={1}
                 maxLength={2000}
-                className="max-h-24 min-h-8 flex-1 resize-none bg-transparent py-1.5 text-sm text-cream-50 outline-none placeholder:text-charcoal-400"
+                className="max-h-24 min-h-10 flex-1 resize-none bg-transparent py-2 text-sm leading-5 text-cream-50 outline-none placeholder:text-charcoal-400"
               />
               <button
                 type="submit"
                 disabled={!draft.trim() || isLoading}
                 aria-label="Send message"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cream-400 text-charcoal-900 transition-colors hover:bg-cream-300 disabled:cursor-not-allowed disabled:opacity-40"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-cream-400 text-charcoal-900 transition-colors hover:bg-cream-300 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                <Send size={15} />
+                <Send size={18} />
               </button>
             </div>
             <p className="mt-1.5 text-center text-[10px] text-charcoal-400">
@@ -413,15 +490,19 @@ export default function BhukkadAssistant() {
       <button
         type="button"
         onClick={() => setIsOpen((open) => !open)}
-        aria-label={isOpen ? 'Close Bhukkad AI' : 'Chat with Bhukkad AI'}
+        aria-label={isOpen ? 'Close Vineet' : 'Chat with Vineet'}
         aria-expanded={isOpen}
-        className={`flex h-14 w-14 items-center justify-center rounded-full shadow-xl shadow-black/30 transition-all duration-200 hover:scale-105 ${
+        className={`${isOpen ? 'hidden md:flex' : 'flex'} h-14 w-14 items-center justify-center rounded-full shadow-xl shadow-black/30 transition-all duration-200 hover:scale-105 ${
           isOpen
             ? 'bg-charcoal-700 text-cream-50 hover:bg-charcoal-600'
             : 'bg-cream-400 text-charcoal-950 hover:bg-cream-300'
         }`}
       >
-        {isOpen ? <X size={23} /> : <MessageCircle size={24} />}
+        {isOpen ? (
+          <X size={23} />
+        ) : (
+          <VineetAvatar className="h-full w-full rounded-full object-cover" />
+        )}
       </button>
     </div>
   );

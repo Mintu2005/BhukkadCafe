@@ -37,6 +37,7 @@ function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
   const [page, setPage] = useState<PageId>('home');
+  const [isAssistantOpen, setIsAssistantOpen] = useState(false);
   const [menuCategory, setMenuCategory] = useState<string | undefined>(undefined);
   const [selectedItem, setSelectedItem] = useState<MenuItem | null>(null);
   const [placedOrder, setPlacedOrder] = useState<Order | null>(null);
@@ -137,10 +138,10 @@ function App() {
           onGoToCart={() => handleNavigate('cart')}
         />
 
-        <BhukkadAssistant />
+        <BhukkadAssistant onOpenChange={setIsAssistantOpen} />
 
         {/* Bottom navigation (mobile only) */}
-        <BottomNav currentPage={navPage} onNavigate={handleNavigate} />
+        {!isAssistantOpen && <BottomNav currentPage={navPage} onNavigate={handleNavigate} />}
 
         {/* Admin access link (footer) */}
         {page === 'home' && (
@@ -161,7 +162,7 @@ function App() {
         )}
 
         {/* Padding for bottom nav on mobile */}
-        <div className="h-16 md:hidden" />
+        {!isAssistantOpen && <div className="h-16 md:hidden" />}
       </div>
     </CartProvider>
   );

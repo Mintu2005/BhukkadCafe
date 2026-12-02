@@ -36,6 +36,28 @@
   }
 }
 
+.bhukkad-chat-safe-area {
+  padding-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+}
+
+.bhukkad-ai-open {
+  top: var(--bhukkad-ai-viewport-top, 0px);
+  height: var(--bhukkad-ai-viewport-height, 100dvh);
+  width: 100vw;
+}
+
+@media (min-width: 768px) {
+  .bhukkad-ai-open {
+    top: auto;
+    right: 1.5rem;
+    bottom: 1.5rem;
+    left: auto;
+    height: auto;
+    width: auto;
+  }
+}
+
 /* Custom scrollbar for desktop */
 ::-webkit-scrollbar {
   width: 8px;
