@@ -4,7 +4,6 @@ import {
   Check,
   LoaderCircle,
   Mic,
-  MicOff,
   Plus,
   Send,
   Trash2,
@@ -38,8 +37,42 @@ interface AssistantResponse {
   menuResults?: MenuResultGroup[];
 }
 
-type VoiceState = 'ready' | 'listening' | 'processing' | 'speaking' | 'error';
+type VoiceState =
+  | 'idle'
+  | 'connecting'
+  | 'listening'
+  | 'user-speaking'
+  | 'processing'
+  | 'assistant-speaking'
+  | 'reconnecting'
+  | 'ended'
+  | 'error';
 type VoiceLanguage = 'en-IN' | 'hi-IN';
+
+interface SendMessageOptions {
+  voiceMode?: boolean;
+  signal?: AbortSignal;
+  onReplyChunk?: (chunk: string) => void;
+  onReader?: (reader: ReadableStreamDefaultReader<Uint8Array> | null) => void;
+  onMenuResults?: (menuResults: MenuResultGroup[]) => void;
+}
+
+interface AvailableSpeechVoice {
+  default: boolean;
+  lang: string;
+  localService: boolean;
+  name: string;
+  voiceURI: string;
+}
+
+interface ScreenWakeLockHandle extends EventTarget {
+  released: boolean;
+  release: () => Promise<void>;
+}
+
+interface ScreenWakeLockApi {
+  request: (type: 'screen') => Promise<ScreenWakeLockHandle>;
+}
 
 interface BrowserRecognitionAlternative {
   transcript: string;
@@ -72,6 +105,116 @@ interface BrowserRecognition extends EventTarget {
 interface BrowserRecognitionWindow extends Window {
   SpeechRecognition?: new () => BrowserRecognition;
   webkitSpeechRecognition?: new () => BrowserRecognition;
+}
+
+function cleanSpokenText(text: string) {
+  return text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/^\s{0,3}#{1,6}\s/gm, '')
+    .replace(/[*_~`>|]/g, '')
+    .replace(/[\p{Extended_Pictographic}\uFE0F]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function takeSpeechChunks(text: string, flush = false) {
+  const chunks: string[] = [];
+  let remaining = text;
+  const sentenceBoundary = /[.!?।](?:["'”’)]*)\s+/u;
+
+  while (true) {
+    const boundary = sentenceBoundary.exec(remaining);
+    if (!boundary) break;
+    const end = boundary.index + boundary[0].length;
+    const chunk = cleanSpokenText(remaining.slice(0, end));
+    if (chunk) chunks.push(chunk);
+    remaining = remaining.slice(end);
+    sentenceBoundary.lastIndex = 0;
+  }
+
+  if (flush) {
+    const chunk = cleanSpokenText(remaining);
+    if (chunk) chunks.push(chunk);
+    return { chunks, remaining: '' };
+  }
+
+  if (remaining.length > 170) {
+    const splitAt = remaining.lastIndexOf(' ', 170);
+    if (splitAt > 100) {
+      const chunk = cleanSpokenText(remaining.slice(0, splitAt));
+      if (chunk) chunks.push(chunk);
+      remaining = remaining.slice(splitAt + 1);
+    }
+  }
+
+  return { chunks, remaining };
+}
+
+async function readSseReply(
+  response: Response,
+  options: Pick<SendMessageOptions, 'signal' | 'onReplyChunk' | 'onReader'>
+): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('The voice response did not include a readable stream.');
+  options.onReader?.(reader);
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let reply = '';
+  let streamFinished = false;
+
+  const readEvent = (event: string) => {
+    const data = event
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart())
+      .join('\n');
+    if (!data) return;
+    if (data === '[DONE]') {
+      streamFinished = true;
+      return;
+    }
+
+    const parsed: unknown = JSON.parse(data);
+    if (typeof parsed !== 'object' || parsed === null) return;
+    if ('error' in parsed) throw new Error('The voice response stream returned an error.');
+    if (!('choices' in parsed) || !Array.isArray(parsed.choices)) return;
+    const choice: unknown = parsed.choices[0];
+    if (typeof choice !== 'object' || choice === null || !('delta' in choice)) return;
+    const delta = choice.delta;
+    if (typeof delta !== 'object' || delta === null || !('content' in delta)) return;
+    const content = delta.content;
+    if (typeof content !== 'string' || !content) return;
+    reply += content;
+    options.onReplyChunk?.(content);
+  };
+
+  const handleAbort = () => {
+    void reader.cancel();
+  };
+  options.signal?.addEventListener('abort', handleAbort, { once: true });
+
+  try {
+    if (options.signal?.aborted) throw new DOMException('The voice response was interrupted.', 'AbortError');
+    while (!streamFinished) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split(/\r?\n\r?\n/);
+      buffer = events.pop() ?? '';
+      for (const event of events) readEvent(event);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim() && !streamFinished) readEvent(buffer);
+    if (options.signal?.aborted) throw new DOMException('The voice response was interrupted.', 'AbortError');
+    return reply.trim();
+  } finally {
+    options.signal?.removeEventListener('abort', handleAbort);
+    options.onReader?.(null);
+    reader.releaseLock();
+  }
 }
 
 const suggestedQuestions = [
@@ -225,25 +368,60 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
   const [draft, setDraft] = useState('');
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
-  const [voiceState, setVoiceState] = useState<VoiceState>('ready');
+  const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [voiceTranscript, setVoiceTranscript] = useState('');
   const [voiceSpeaker, setVoiceSpeaker] = useState<'user' | 'assistant'>('user');
+  const [voiceMenuResults, setVoiceMenuResults] = useState<MenuResultGroup[]>([]);
   const [voiceError, setVoiceError] = useState('');
   const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>('en-IN');
   const messageListRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const messagesRef = useRef(messages);
+  const isLoadingRef = useRef(false);
   const voiceModeActiveRef = useRef(false);
-  const voiceStateRef = useRef<VoiceState>('ready');
+  const voiceStateRef = useRef<VoiceState>('idle');
+  const voiceLanguageRef = useRef<VoiceLanguage>('en-IN');
   const browserRecognitionRef = useRef<BrowserRecognition | null>(null);
-  const browserSpeechCompletionRef = useRef<(() => void) | null>(null);
+  const browserSpeechCompletionsRef = useRef(new Set<() => void>());
   const nativeListeningRef = useRef(false);
+  const nativeVoiceReadyRef = useRef(false);
   const nativeListenersRef = useRef<PluginListenerHandle[]>([]);
   const voiceTranscriptRef = useRef('');
   const processingVoiceRef = useRef(false);
+  const queuedVoiceMessageRef = useRef('');
+  const voiceTurnIdRef = useRef(0);
+  const responseAbortControllerRef = useRef<AbortController | null>(null);
+  const recognitionRestartTimerRef = useRef<number | null>(null);
+  const nativeFinalizeTimerRef = useRef<number | null>(null);
+  const nativeWatchdogTimerRef = useRef<number | null>(null);
+  const recognitionRestartAttemptsRef = useRef(0);
+  const speechStreamReaderRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+  const audioStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const audioSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const audioAnalyserRef = useRef<AnalyserNode | null>(null);
+  const bargeInFrameRef = useRef<number | null>(null);
+  const screenWakeLockRef = useRef<ScreenWakeLockHandle | null>(null);
+  const assistantSpokenTextRef = useRef('');
+  const echoGuardUntilRef = useRef(0);
+  const bargeInAvailableRef = useRef(false);
+  const selectedNativeVoicesRef = useRef<Partial<Record<VoiceLanguage, number>>>({});
+  const orbRef = useRef<HTMLDivElement>(null);
 
   const updateVoiceState = (state: VoiceState) => {
     voiceStateRef.current = state;
     setVoiceState(state);
+  };
+
+  const setChatLoading = (loading: boolean) => {
+    isLoadingRef.current = loading;
+    setIsLoading(loading);
+  };
+
+  const updateMessages = (update: (current: AssistantMessage[]) => AssistantMessage[]) => {
+    const next = update(messagesRef.current);
+    messagesRef.current = next;
+    setMessages(next);
   };
 
   const setVoiceTranscriptText = (transcript: string, speaker: 'user' | 'assistant') => {
@@ -251,6 +429,10 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     setVoiceTranscript(transcript);
     setVoiceSpeaker(speaker);
   };
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   useEffect(() => {
     messageListRef.current?.scrollTo({
@@ -325,19 +507,22 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     return () => viewport?.removeEventListener('resize', scrollToLatest);
   }, [isOpen]);
 
-  const sendMessage = async (text: string): Promise<string | null> => {
+  const sendMessage = async (
+    text: string,
+    options: SendMessageOptions = {}
+  ): Promise<string | null> => {
     const content = text.trim();
-    if (!content || isLoading) return null;
+    if (!content || isLoadingRef.current) return null;
 
     const userMessage: AssistantMessage = {
       id: messageId(),
       role: 'user',
       content,
     };
-    const nextMessages = [...messages, userMessage];
-    setMessages(nextMessages);
+    const nextMessages = [...messagesRef.current, userMessage];
+    updateMessages(() => nextMessages);
     setDraft('');
-    setIsLoading(true);
+    setChatLoading(true);
 
     try {
       const { data, error } = await supabase.functions.invoke('bhukkad-ai', {
@@ -346,23 +531,38 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
             role,
             content: messageContent,
           })),
+          ...(options.voiceMode ? { voiceMode: true, stream: true } : {}),
         },
       });
 
       if (error) throw error;
-      const responseData: unknown = data;
-      if (
-        typeof responseData !== 'object' ||
-        responseData === null ||
-        !('reply' in responseData) ||
-        typeof responseData.reply !== 'string' ||
-        !responseData.reply.trim()
-      ) {
-        throw new Error('The assistant returned an empty response.');
-      }
-      const response = responseData as AssistantResponse;
+      if (options.signal?.aborted) throw new DOMException('The voice response was interrupted.', 'AbortError');
 
-      setMessages((current) => [
+      let response: AssistantResponse;
+      if (data instanceof Response) {
+        const reply = await readSseReply(data, {
+          signal: options.signal,
+          onReplyChunk: options.onReplyChunk,
+          onReader: options.onReader,
+        });
+        if (!reply) throw new Error('The assistant returned an empty response.');
+        response = { reply };
+      } else {
+        const responseData: unknown = data;
+        if (
+          typeof responseData !== 'object' ||
+          responseData === null ||
+          !('reply' in responseData) ||
+          typeof responseData.reply !== 'string' ||
+          !responseData.reply.trim()
+        ) {
+          throw new Error('The assistant returned an empty response.');
+        }
+        response = responseData as AssistantResponse;
+      }
+      if (options.signal?.aborted) throw new DOMException('The voice response was interrupted.', 'AbortError');
+
+      updateMessages((current) => [
         ...current,
         {
           id: messageId(),
@@ -371,10 +571,15 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
           menuResults: response.menuResults,
         },
       ]);
+      options.onMenuResults?.(response.menuResults ?? []);
       return response.reply;
     } catch (error) {
+      if (options.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+        updateMessages((current) => current.filter((message) => message.id !== userMessage.id));
+        return null;
+      }
       const failureMessage = await getAssistantFailureMessage(error);
-      setMessages((current) => [
+      updateMessages((current) => [
         ...current,
         {
           id: messageId(),
@@ -384,7 +589,7 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
       ]);
       return failureMessage;
     } finally {
-      setIsLoading(false);
+      setChatLoading(false);
     }
   };
 
@@ -395,16 +600,59 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
         ? error.message.toLowerCase()
         : '';
 
-    if (code.includes('permission') || code.includes('not-allowed') || code.includes('service-not-allowed')) {
+    if (
+      code.includes('permission') ||
+      code.includes('not-allowed') ||
+      code.includes('service-not-allowed') ||
+      code.includes('audio-capture')
+    ) {
       return 'Microphone access is blocked. Allow microphone access in your device or browser settings, then try again.';
     }
-    if (code.includes('voice_recognition_unavailable') || code.includes('not supported')) {
+    if (
+      code.includes('voice_recognition_unavailable') ||
+      code.includes('not supported') ||
+      code.includes('not available') ||
+      code.includes('not found')
+    ) {
       return 'Voice input is not available on this device. You can continue chatting by text.';
     }
     if (code.includes('no-speech') || code.includes('no speech')) {
-      return 'I didn’t catch that. Tap the microphone and try speaking again.';
+      return 'I didn’t catch that. I’ll keep listening; speak whenever you’re ready.';
     }
-    return 'Voice input could not start. Check your microphone access and try again.';
+    return 'Voice recognition paused unexpectedly. Reconnecting now.';
+  };
+
+  const isFatalVoiceError = (error: unknown) => {
+    const code = typeof error === 'string'
+      ? error.toLowerCase()
+      : error instanceof Error
+        ? error.message.toLowerCase()
+        : '';
+    return (
+      code.includes('permission') ||
+      code.includes('not-allowed') ||
+      code.includes('service-not-allowed') ||
+      code.includes('audio-capture') ||
+      code.includes('audio recording error') ||
+      code.includes('not supported') ||
+      code.includes('not available') ||
+      code.includes('not found')
+    );
+  };
+
+  const clearVoiceTimers = () => {
+    if (recognitionRestartTimerRef.current !== null) {
+      window.clearTimeout(recognitionRestartTimerRef.current);
+      recognitionRestartTimerRef.current = null;
+    }
+    if (nativeFinalizeTimerRef.current !== null) {
+      window.clearTimeout(nativeFinalizeTimerRef.current);
+      nativeFinalizeTimerRef.current = null;
+    }
+    if (nativeWatchdogTimerRef.current !== null) {
+      window.clearInterval(nativeWatchdogTimerRef.current);
+      nativeWatchdogTimerRef.current = null;
+    }
   };
 
   const removeNativeListeners = async () => {
@@ -413,17 +661,101 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     await Promise.all(listeners.map((listener) => listener.remove()));
   };
 
-  const speakReply = async (text: string) => {
-    const language = /[\u0900-\u097f]/.test(text) ? 'hi-IN' : 'en-IN';
+  const stopBargeInMonitor = async () => {
+    if (bargeInFrameRef.current !== null) {
+      window.cancelAnimationFrame(bargeInFrameRef.current);
+      bargeInFrameRef.current = null;
+    }
+    audioSourceRef.current?.disconnect();
+    audioSourceRef.current = null;
+    audioAnalyserRef.current?.disconnect();
+    audioAnalyserRef.current = null;
+    audioStreamRef.current?.getTracks().forEach((track) => track.stop());
+    audioStreamRef.current = null;
+    orbRef.current?.style.setProperty('--voice-scale', '1');
+  };
+
+  const releaseScreenWakeLock = async () => {
+    const wakeLock = screenWakeLockRef.current;
+    screenWakeLockRef.current = null;
+    if (!wakeLock || wakeLock.released) return;
+    try {
+      await wakeLock.release();
+    } catch {
+      console.warn('Vineet screen wake lock could not be released');
+    }
+  };
+
+  const requestScreenWakeLock = async () => {
+    const wakeLockApi = (navigator as Navigator & { wakeLock?: ScreenWakeLockApi }).wakeLock;
+    if (!wakeLockApi || screenWakeLockRef.current) return;
+    try {
+      screenWakeLockRef.current = await wakeLockApi.request('screen');
+    } catch {
+      console.info('Screen wake lock is unavailable; the device may sleep during a voice session.');
+    }
+  };
+
+  const stopAudioContext = async () => {
+    const context = audioContextRef.current;
+    audioContextRef.current = null;
+    if (context && context.state !== 'closed') {
+      try {
+        await context.close();
+      } catch {
+        console.warn('Vineet audio monitor could not be closed cleanly');
+      }
+    }
+  };
+
+  const stopSpeechPlayback = async () => {
+    if (Capacitor.isNativePlatform()) {
+      await TextToSpeech.stop();
+    } else {
+      window.speechSynthesis?.cancel();
+      for (const complete of [...browserSpeechCompletionsRef.current]) complete();
+    }
+  };
+
+  const selectNativeTtsVoices = async () => {
+    try {
+      const { voices } = await TextToSpeech.getSupportedVoices();
+      for (const language of ['en-IN', 'hi-IN'] as const) {
+        const locale = language.toLowerCase();
+        const languageCode = locale.slice(0, 2);
+        const matching = voices
+          .map((voice, index) => ({ voice: voice as AvailableSpeechVoice, index }))
+          .filter(({ voice }) => voice.lang.toLowerCase().startsWith(languageCode));
+        const preferred =
+          matching.find(({ voice }) => /(?:^|[-_ ])male(?:$|[-_ ])/i.test(`${voice.name} ${voice.voiceURI}`)) ??
+          matching.find(({ voice }) => voice.lang.toLowerCase() === locale && !voice.localService) ??
+          matching.find(({ voice }) => voice.lang.toLowerCase() === locale) ??
+          matching[0];
+        if (preferred) selectedNativeVoicesRef.current[language] = preferred.index;
+      }
+    } catch (error) {
+      console.info('Vineet will use the default device voice.', {
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+    }
+  };
+
+  const getSpeechLanguage = (text: string): VoiceLanguage =>
+    /[\u0900-\u097f]/.test(text) ? 'hi-IN' : 'en-IN';
+
+  const speakChunk = async (text: string) => {
+    const language = getSpeechLanguage(text);
 
     if (Capacitor.isNativePlatform()) {
+      const voiceIndex = selectedNativeVoicesRef.current[language];
       await TextToSpeech.speak({
         text,
         lang: language,
-        rate: 1,
-        pitch: 1,
+        rate: 0.96,
+        pitch: 0.92,
         volume: 1,
-        queueStrategy: QueueStrategy.Flush,
+        ...(voiceIndex === undefined ? {} : { voice: voiceIndex }),
+        queueStrategy: QueueStrategy.Add,
       });
       return;
     }
@@ -432,63 +764,266 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
       throw new Error('Voice playback is not supported in this browser.');
     }
 
-    window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = language;
+    const browserVoices = window.speechSynthesis.getVoices();
+    const matchingVoices = browserVoices.filter((voice) =>
+      voice.lang.toLowerCase().startsWith(language.slice(0, 2))
+    );
+    utterance.voice =
+      matchingVoices.find((voice) => /(?:^|[-_ ])male(?:$|[-_ ])/i.test(`${voice.name} ${voice.voiceURI}`)) ??
+      matchingVoices.find((voice) => voice.lang.toLowerCase() === language.toLowerCase()) ??
+      matchingVoices[0] ??
+      null;
+    utterance.rate = 0.96;
+    utterance.pitch = 0.92;
 
     await new Promise<void>((resolve, reject) => {
       let completed = false;
       const finish = () => {
         if (completed) return;
         completed = true;
-        browserSpeechCompletionRef.current = null;
+        browserSpeechCompletionsRef.current.delete(cancel);
         resolve();
       };
-      browserSpeechCompletionRef.current = finish;
+      const cancel = () => finish();
+      browserSpeechCompletionsRef.current.add(cancel);
       utterance.onend = finish;
       utterance.onerror = (event) => {
         if (completed) return;
         completed = true;
-        browserSpeechCompletionRef.current = null;
+        browserSpeechCompletionsRef.current.delete(cancel);
         reject(new Error(event.error || 'Speech playback failed.'));
       };
       window.speechSynthesis.speak(utterance);
     });
   };
 
+  const isLikelySpeechEcho = (transcript: string) => {
+    if (Date.now() > echoGuardUntilRef.current) return false;
+    const words = transcript.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+    if (words.length < 5) return false;
+    const spokenWords = new Set(assistantSpokenTextRef.current.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+    const overlap = words.filter((word) => spokenWords.has(word)).length / words.length;
+    return overlap >= 0.78;
+  };
+
+  const scheduleRecognitionRestart = (delay = 350) => {
+    if (!voiceModeActiveRef.current || voiceStateRef.current === 'error') return;
+    if (recognitionRestartTimerRef.current !== null) {
+      window.clearTimeout(recognitionRestartTimerRef.current);
+    }
+    updateVoiceState('reconnecting');
+    const backoff = Math.min(delay + recognitionRestartAttemptsRef.current * 250, 2200);
+    recognitionRestartAttemptsRef.current += 1;
+    recognitionRestartTimerRef.current = window.setTimeout(() => {
+      recognitionRestartTimerRef.current = null;
+      if (voiceModeActiveRef.current) void beginListeningCycle();
+    }, backoff);
+  };
+
+  const finalizeNativeUtterance = () => {
+    if (nativeFinalizeTimerRef.current !== null) {
+      window.clearTimeout(nativeFinalizeTimerRef.current);
+      nativeFinalizeTimerRef.current = null;
+    }
+    nativeListeningRef.current = false;
+    void removeNativeListeners().catch(() => {
+      console.warn('Vineet voice listener cleanup failed');
+    });
+    if (!voiceModeActiveRef.current || processingVoiceRef.current) return;
+
+    const transcript = voiceTranscriptRef.current.trim();
+    if (transcript && !isLikelySpeechEcho(transcript)) {
+      recognitionRestartAttemptsRef.current = 0;
+      void processVoiceMessage(transcript);
+    } else {
+      scheduleRecognitionRestart();
+    }
+  };
+
+  const scheduleNativeFinalization = () => {
+    if (nativeFinalizeTimerRef.current !== null) {
+      window.clearTimeout(nativeFinalizeTimerRef.current);
+    }
+    nativeListeningRef.current = false;
+    nativeFinalizeTimerRef.current = window.setTimeout(finalizeNativeUtterance, 450);
+  };
+
+  const startBargeInMonitor = async (turnId: number) => {
+    if (!bargeInAvailableRef.current || !navigator.mediaDevices?.getUserMedia) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (
+        !voiceModeActiveRef.current ||
+        turnId !== voiceTurnIdRef.current ||
+        voiceStateRef.current !== 'assistant-speaking'
+      ) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      const context = audioContextRef.current;
+      if (!context || context.state === 'closed') {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      if (context.state === 'suspended') await context.resume();
+
+      const source = context.createMediaStreamSource(stream);
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      audioStreamRef.current = stream;
+      audioSourceRef.current = source;
+      audioAnalyserRef.current = analyser;
+
+      const samples = new Float32Array(analyser.fftSize);
+      const monitorStartedAt = performance.now();
+      let voicedFrames = 0;
+      const monitor = () => {
+        if (
+          !voiceModeActiveRef.current ||
+          turnId !== voiceTurnIdRef.current ||
+          voiceStateRef.current !== 'assistant-speaking'
+        ) {
+          void stopBargeInMonitor();
+          return;
+        }
+
+        analyser.getFloatTimeDomainData(samples);
+        let energy = 0;
+        for (const sample of samples) energy += sample * sample;
+        const rms = Math.sqrt(energy / samples.length);
+        orbRef.current?.style.setProperty('--voice-scale', String(1 + Math.min(0.08, rms * 1.6)));
+
+        if (performance.now() - monitorStartedAt > 450 && rms > 0.055) voicedFrames += 1;
+        else if (rms < 0.03) voicedFrames = 0;
+
+        if (voicedFrames >= 8) {
+          void interruptAssistant(turnId);
+          return;
+        }
+        bargeInFrameRef.current = window.requestAnimationFrame(monitor);
+      };
+      bargeInFrameRef.current = window.requestAnimationFrame(monitor);
+    } catch (error) {
+      bargeInAvailableRef.current = false;
+      console.info('Vineet barge-in monitoring is unavailable on this device.', {
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+      await stopBargeInMonitor();
+    }
+  };
+
   const processVoiceMessage = async (text: string) => {
     const content = text.trim();
-    if (!content || processingVoiceRef.current || !voiceModeActiveRef.current) return;
+    if (!content || !voiceModeActiveRef.current) return;
+    if (isLikelySpeechEcho(content)) {
+      scheduleRecognitionRestart();
+      return;
+    }
+    if (processingVoiceRef.current || isLoadingRef.current) {
+      queuedVoiceMessageRef.current = content;
+      return;
+    }
 
     processingVoiceRef.current = true;
     setVoiceTranscriptText(content, 'user');
+    setVoiceMenuResults([]);
     setVoiceError('');
     updateVoiceState('processing');
+    assistantSpokenTextRef.current = '';
+    const turnId = ++voiceTurnIdRef.current;
+    const abortController = new AbortController();
+    responseAbortControllerRef.current = abortController;
+    let speechBuffer = '';
+    let hasQueuedSpeech = false;
+    let bargeInMonitorStarted = false;
+    let playbackError: unknown = null;
+    const playbackPromises: Promise<void>[] = [];
+
+    const queueSpeech = (chunk: string) => {
+      if (!chunk || !voiceModeActiveRef.current || turnId !== voiceTurnIdRef.current) return;
+      hasQueuedSpeech = true;
+      assistantSpokenTextRef.current = `${assistantSpokenTextRef.current} ${chunk}`.trim();
+      updateVoiceState('assistant-speaking');
+      if (!bargeInMonitorStarted) {
+        bargeInMonitorStarted = true;
+        void startBargeInMonitor(turnId);
+      }
+      playbackPromises.push(
+        speakChunk(chunk).catch((error: unknown) => {
+          if (voiceModeActiveRef.current && turnId === voiceTurnIdRef.current) playbackError = error;
+          console.warn('Vineet speech playback failed', {
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          });
+        })
+      );
+    };
 
     try {
-      const reply = await sendMessage(content);
+      const reply = await sendMessage(content, {
+        voiceMode: true,
+        signal: abortController.signal,
+        onReader: (reader) => {
+          speechStreamReaderRef.current = reader;
+        },
+        onMenuResults: setVoiceMenuResults,
+        onReplyChunk: (chunk) => {
+          if (turnId !== voiceTurnIdRef.current || abortController.signal.aborted) return;
+          speechBuffer += chunk;
+          const extracted = takeSpeechChunks(speechBuffer);
+          speechBuffer = extracted.remaining;
+          extracted.chunks.forEach(queueSpeech);
+        },
+      });
+      if (turnId !== voiceTurnIdRef.current || !voiceModeActiveRef.current) return;
       if (!reply) {
-        if (voiceModeActiveRef.current) updateVoiceState('ready');
+        scheduleRecognitionRestart();
         return;
       }
-      if (!voiceModeActiveRef.current) return;
 
       setVoiceTranscriptText(reply, 'assistant');
-      updateVoiceState('speaking');
-      await speakReply(reply);
-      if (voiceModeActiveRef.current && voiceStateRef.current === 'speaking') {
-        updateVoiceState('ready');
+      if (!hasQueuedSpeech) {
+        takeSpeechChunks(reply, true).chunks.forEach(queueSpeech);
+      } else {
+        takeSpeechChunks(speechBuffer, true).chunks.forEach(queueSpeech);
       }
+      await Promise.all(playbackPromises);
+      if (turnId !== voiceTurnIdRef.current || !voiceModeActiveRef.current) return;
+      await stopBargeInMonitor();
+
+      if (playbackError) {
+        setVoiceError('Vineet replied, but the installed system voice could not finish playback.');
+      } else {
+        setVoiceError('');
+      }
+      scheduleRecognitionRestart(250);
     } catch (error) {
-      console.warn('Vineet voice playback failed', {
+      console.warn('Vineet voice turn failed', {
         errorName: error instanceof Error ? error.name : 'UnknownError',
       });
-      if (voiceModeActiveRef.current) {
-        setVoiceError('Vineet replied, but voice playback is unavailable. You can still read the response in chat.');
-        updateVoiceState('error');
+      if (voiceModeActiveRef.current && turnId === voiceTurnIdRef.current) {
+        setVoiceError('Vineet could not finish that voice turn. Reconnecting now.');
+        scheduleRecognitionRestart();
       }
     } finally {
-      processingVoiceRef.current = false;
+      if (turnId === voiceTurnIdRef.current) processingVoiceRef.current = false;
+      if (responseAbortControllerRef.current === abortController) {
+        responseAbortControllerRef.current = null;
+      }
+      const queuedMessage = queuedVoiceMessageRef.current;
+      if (queuedMessage && voiceModeActiveRef.current && !processingVoiceRef.current) {
+        queuedVoiceMessageRef.current = '';
+        window.setTimeout(() => void processVoiceMessage(queuedMessage), 0);
+      }
     }
   };
 
@@ -498,11 +1033,12 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     if (!Recognition) throw new Error('VOICE_RECOGNITION_UNAVAILABLE');
 
     const recognition = new Recognition();
-    recognition.lang = voiceLanguage;
-    recognition.continuous = false;
+    recognition.lang = voiceLanguageRef.current;
+    recognition.continuous = true;
     recognition.interimResults = true;
     browserRecognitionRef.current = recognition;
     updateVoiceState('listening');
+    let finalSubmitted = false;
 
     recognition.onresult = (event) => {
       let finalTranscript = '';
@@ -514,40 +1050,56 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
         else interimTranscript += resultText;
       }
       const currentTranscript = (finalTranscript || interimTranscript).trim();
-      if (currentTranscript) setVoiceTranscriptText(currentTranscript, 'user');
-      if (finalTranscript.trim()) void processVoiceMessage(finalTranscript);
+      if (currentTranscript) {
+        setVoiceTranscriptText(currentTranscript, 'user');
+        updateVoiceState(finalTranscript.trim() ? 'processing' : 'user-speaking');
+      }
+      if (finalTranscript.trim() && !finalSubmitted) {
+        finalSubmitted = true;
+        recognition.stop();
+        void processVoiceMessage(finalTranscript);
+      }
     };
 
     recognition.onerror = (event) => {
       browserRecognitionRef.current = null;
       if (!voiceModeActiveRef.current || processingVoiceRef.current) return;
-      setVoiceError(getVoiceErrorMessage(event.error));
-      updateVoiceState('error');
+      if (isFatalVoiceError(event.error)) {
+        failVoiceSession(getVoiceErrorMessage(event.error));
+      } else {
+        scheduleRecognitionRestart(event.error === 'no-speech' ? 250 : 700);
+      }
     };
 
     recognition.onend = () => {
       browserRecognitionRef.current = null;
-      if (!voiceModeActiveRef.current || processingVoiceRef.current || voiceStateRef.current !== 'listening') {
-        return;
-      }
+      if (!voiceModeActiveRef.current || processingVoiceRef.current) return;
+      if (voiceStateRef.current === 'assistant-speaking' || voiceStateRef.current === 'processing') return;
       const transcript = voiceTranscriptRef.current.trim();
-      if (transcript) {
+      if (transcript && !finalSubmitted && !isLikelySpeechEcho(transcript)) {
+        finalSubmitted = true;
         void processVoiceMessage(transcript);
       } else {
-        setVoiceError(getVoiceErrorMessage('no-speech'));
-        updateVoiceState('error');
+        scheduleRecognitionRestart(300);
       }
     };
 
     recognition.start();
   };
 
-  const startVoiceRecognition = async () => {
-    if (!voiceModeActiveRef.current || isLoading || voiceStateRef.current === 'processing') return;
-
-    processingVoiceRef.current = false;
+  const beginListeningCycle = async () => {
+    if (
+      !voiceModeActiveRef.current ||
+      processingVoiceRef.current ||
+      nativeListeningRef.current ||
+      browserRecognitionRef.current
+    ) return;
+    if (recognitionRestartTimerRef.current !== null) {
+      window.clearTimeout(recognitionRestartTimerRef.current);
+      recognitionRestartTimerRef.current = null;
+    }
     setVoiceTranscriptText('', 'user');
-    setVoiceError('');
+    updateVoiceState(recognitionRestartAttemptsRef.current > 0 ? 'reconnecting' : 'connecting');
 
     try {
       if (!Capacitor.isNativePlatform()) {
@@ -555,42 +1107,34 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
         return;
       }
 
-      const { available } = await SpeechRecognition.available();
-      if (!voiceModeActiveRef.current) return;
-      if (!available) {
-        startBrowserRecognition();
-        return;
-      }
-
-      let permissions = await SpeechRecognition.checkPermissions();
-      if (permissions.speechRecognition !== 'granted') {
-        permissions = await SpeechRecognition.requestPermissions();
-      }
-      if (!voiceModeActiveRef.current) return;
-      if (permissions.speechRecognition !== 'granted') {
-        throw new Error('MIC_PERMISSION_DENIED');
+      if (!nativeVoiceReadyRef.current) {
+        const { available } = await SpeechRecognition.available();
+        if (!voiceModeActiveRef.current) return;
+        if (!available) throw new Error('VOICE_RECOGNITION_UNAVAILABLE');
+        let permissions = await SpeechRecognition.checkPermissions();
+        if (permissions.speechRecognition !== 'granted') {
+          permissions = await SpeechRecognition.requestPermissions();
+        }
+        if (!voiceModeActiveRef.current) return;
+        if (permissions.speechRecognition !== 'granted') throw new Error('MIC_PERMISSION_DENIED');
+        nativeVoiceReadyRef.current = true;
       }
 
       const partialResultsListener = await SpeechRecognition.addListener('partialResults', ({ matches }) => {
         const transcript = matches[0]?.trim();
         if (transcript && voiceModeActiveRef.current) {
           setVoiceTranscriptText(transcript, 'user');
+          updateVoiceState('user-speaking');
+          recognitionRestartAttemptsRef.current = 0;
         }
       });
       const listeningStateListener = await SpeechRecognition.addListener('listeningState', ({ status }) => {
-        if (status !== 'stopped') return;
-        nativeListeningRef.current = false;
-        void removeNativeListeners().catch(() => {
-          console.warn('Vineet voice listener cleanup failed');
-        });
-        if (!voiceModeActiveRef.current || processingVoiceRef.current) return;
-
-        const transcript = voiceTranscriptRef.current.trim();
-        if (transcript) {
-          void processVoiceMessage(transcript);
+        if (!voiceModeActiveRef.current) return;
+        if (status === 'started') {
+          updateVoiceState('user-speaking');
+          recognitionRestartAttemptsRef.current = 0;
         } else {
-          setVoiceError(getVoiceErrorMessage('no-speech'));
-          updateVoiceState('error');
+          scheduleNativeFinalization();
         }
       });
       nativeListenersRef.current = [partialResultsListener, listeningStateListener];
@@ -598,11 +1142,29 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
       updateVoiceState('listening');
 
       await SpeechRecognition.start({
-        language: voiceLanguage,
+        language: voiceLanguageRef.current,
         maxResults: 1,
         partialResults: true,
         popup: false,
       });
+      if (voiceModeActiveRef.current && nativeListeningRef.current && voiceStateRef.current === 'connecting') {
+        updateVoiceState('listening');
+      }
+
+      if (nativeWatchdogTimerRef.current === null) {
+        nativeWatchdogTimerRef.current = window.setInterval(() => {
+          if (
+            !voiceModeActiveRef.current ||
+            !nativeListeningRef.current ||
+            (voiceStateRef.current !== 'listening' && voiceStateRef.current !== 'user-speaking')
+          ) return;
+          void SpeechRecognition.isListening()
+            .then(({ listening }) => {
+              if (!listening && nativeListeningRef.current) scheduleNativeFinalization();
+            })
+            .catch(() => scheduleNativeFinalization());
+        }, 900);
+      }
     } catch (error) {
       nativeListeningRef.current = false;
       await removeNativeListeners().catch(() => {
@@ -612,41 +1174,47 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
         errorName: error instanceof Error ? error.name : 'UnknownError',
       });
       if (voiceModeActiveRef.current) {
-        setVoiceError(getVoiceErrorMessage(error));
-        updateVoiceState('error');
+        if (isFatalVoiceError(error)) failVoiceSession(getVoiceErrorMessage(error));
+        else scheduleRecognitionRestart(700);
       }
     }
   };
 
-  const stopVoiceRecognition = async () => {
-    if (nativeListeningRef.current) {
-      await SpeechRecognition.stop();
-    } else {
-      browserRecognitionRef.current?.stop();
-    }
+  const scheduleRecognitionRestartOnNativeStop = () => {
+    if (!voiceModeActiveRef.current) return;
+    scheduleRecognitionRestart(500);
   };
 
-  const stopVoicePlayback = async () => {
-    if (Capacitor.isNativePlatform()) {
-      await TextToSpeech.stop();
-    } else {
-      window.speechSynthesis?.cancel();
-      browserSpeechCompletionRef.current?.();
-    }
-    if (voiceModeActiveRef.current) updateVoiceState('ready');
-  };
-
-  const openVoiceMode = () => {
-    voiceModeActiveRef.current = true;
+  const interruptAssistant = async (turnId: number) => {
+    if (
+      !voiceModeActiveRef.current ||
+      turnId !== voiceTurnIdRef.current ||
+      voiceStateRef.current !== 'assistant-speaking'
+    ) return;
+    voiceTurnIdRef.current += 1;
+    echoGuardUntilRef.current = Date.now() + 1800;
     processingVoiceRef.current = false;
-    setVoiceError('');
+    responseAbortControllerRef.current?.abort();
+    if (speechStreamReaderRef.current) {
+      void speechStreamReaderRef.current.cancel().catch(() => {
+        console.warn('Vineet response stream could not be cancelled cleanly');
+      });
+    }
+    updateVoiceState('user-speaking');
     setVoiceTranscriptText('', 'user');
-    updateVoiceState('ready');
-    setIsVoiceModeOpen(true);
+    await stopBargeInMonitor();
+    await stopSpeechPlayback().catch(() => {
+      console.warn('Vineet speech playback interruption failed');
+    });
+    if (voiceModeActiveRef.current) scheduleRecognitionRestartOnNativeStop();
   };
 
-  const closeVoiceMode = () => {
+  const failVoiceSession = (message: string) => {
     voiceModeActiveRef.current = false;
+    voiceTurnIdRef.current += 1;
+    clearVoiceTimers();
+    responseAbortControllerRef.current?.abort();
+    responseAbortControllerRef.current = null;
     browserRecognitionRef.current?.abort();
     browserRecognitionRef.current = null;
     if (nativeListeningRef.current) {
@@ -658,41 +1226,142 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
     void removeNativeListeners().catch(() => {
       console.warn('Vineet voice listener cleanup failed');
     });
-    if (Capacitor.isNativePlatform()) {
-      void TextToSpeech.stop().catch(() => {
-        console.warn('Vineet voice playback stop failed');
-      });
-    } else {
-      window.speechSynthesis?.cancel();
-      browserSpeechCompletionRef.current?.();
-    }
+    void stopBargeInMonitor();
+    void stopSpeechPlayback().catch(() => {
+      console.warn('Vineet speech playback stop failed');
+    });
+    void stopAudioContext();
+    void releaseScreenWakeLock();
     processingVoiceRef.current = false;
-    updateVoiceState('ready');
+    setVoiceError(message);
+    updateVoiceState('error');
+  };
+
+  const startVoiceSession = async () => {
+    voiceModeActiveRef.current = true;
+    nativeVoiceReadyRef.current = false;
+    recognitionRestartAttemptsRef.current = 0;
+    updateVoiceState('connecting');
+    setVoiceTranscriptText('', 'user');
+    setVoiceMenuResults([]);
+    setVoiceError('');
+
+    if (typeof AudioContext !== 'undefined') {
+      try {
+        audioContextRef.current = new AudioContext();
+        void audioContextRef.current.resume().catch(() => {
+          console.info('Audio monitoring is unavailable until playback starts.');
+        });
+      } catch {
+        bargeInAvailableRef.current = false;
+      }
+    }
+
+    try {
+      await requestScreenWakeLock();
+      await selectNativeTtsVoices();
+      if (Capacitor.isNativePlatform()) {
+        const { available } = await SpeechRecognition.available();
+        if (!available) throw new Error('VOICE_RECOGNITION_UNAVAILABLE');
+        let permissions = await SpeechRecognition.checkPermissions();
+        if (permissions.speechRecognition !== 'granted') {
+          permissions = await SpeechRecognition.requestPermissions();
+        }
+        if (permissions.speechRecognition !== 'granted') throw new Error('MIC_PERMISSION_DENIED');
+        nativeVoiceReadyRef.current = true;
+      } else {
+        const browserWindow = window as BrowserRecognitionWindow;
+        if (!browserWindow.SpeechRecognition && !browserWindow.webkitSpeechRecognition) {
+          throw new Error('VOICE_RECOGNITION_UNAVAILABLE');
+        }
+      }
+
+      if (!voiceModeActiveRef.current) return;
+      if (navigator.mediaDevices?.getUserMedia) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          bargeInAvailableRef.current = true;
+          stream.getTracks().forEach((track) => track.stop());
+        } catch (error) {
+          bargeInAvailableRef.current = false;
+          console.info('Vineet will continue without voice interruption monitoring.', {
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          });
+        }
+      }
+      if (voiceModeActiveRef.current) await beginListeningCycle();
+    } catch (error) {
+      if (voiceModeActiveRef.current) failVoiceSession(getVoiceErrorMessage(error));
+    }
+  };
+
+  const openVoiceMode = () => {
+    setIsVoiceModeOpen(true);
+    void startVoiceSession();
+  };
+
+  const selectVoiceLanguage = (language: VoiceLanguage) => {
+    voiceLanguageRef.current = language;
+    setVoiceLanguage(language);
+    if (!voiceModeActiveRef.current) return;
+    if (nativeListeningRef.current) {
+      void SpeechRecognition.stop().catch(() => {
+        console.warn('Vineet could not switch recognition language immediately');
+      });
+    } else if (browserRecognitionRef.current) {
+      browserRecognitionRef.current.stop();
+    }
+  };
+
+  const endVoiceSession = () => {
+    voiceModeActiveRef.current = false;
+    voiceTurnIdRef.current += 1;
+    clearVoiceTimers();
+    responseAbortControllerRef.current?.abort();
+    responseAbortControllerRef.current = null;
+    if (speechStreamReaderRef.current) {
+      void speechStreamReaderRef.current.cancel().catch(() => {
+        console.warn('Vineet response stream could not be cancelled cleanly');
+      });
+    }
+    browserRecognitionRef.current?.abort();
+    browserRecognitionRef.current = null;
+    if (nativeListeningRef.current) {
+      nativeListeningRef.current = false;
+      void SpeechRecognition.stop().catch(() => {
+        console.warn('Vineet voice recognition stop failed');
+      });
+    }
+    void removeNativeListeners().catch(() => {
+      console.warn('Vineet voice listener cleanup failed');
+    });
+    void stopBargeInMonitor();
+    void stopSpeechPlayback().catch(() => {
+      console.warn('Vineet speech playback stop failed');
+    });
+    void stopAudioContext();
+    void releaseScreenWakeLock();
+    processingVoiceRef.current = false;
+    queuedVoiceMessageRef.current = '';
+    updateVoiceState('ended');
     setVoiceError('');
     setIsVoiceModeOpen(false);
   };
 
-  const handleVoiceControl = () => {
-    if (voiceState === 'listening') {
-      void stopVoiceRecognition().catch((error: unknown) => {
-        console.warn('Vineet voice recognition stop failed', {
-          errorName: error instanceof Error ? error.name : 'UnknownError',
-        });
-      });
-    } else if (voiceState === 'speaking') {
-      void stopVoicePlayback().catch((error: unknown) => {
-        console.warn('Vineet voice playback stop failed', {
-          errorName: error instanceof Error ? error.name : 'UnknownError',
-        });
-      });
-    } else if (voiceState !== 'processing') {
-      void startVoiceRecognition();
-    }
-  };
+  const closeVoiceMode = endVoiceSession;
 
   useEffect(() => {
+    const browserSpeechCompletions = browserSpeechCompletionsRef.current;
     return () => {
       voiceModeActiveRef.current = false;
+      clearVoiceTimers();
+      responseAbortControllerRef.current?.abort();
       browserRecognitionRef.current?.abort();
       window.speechSynthesis?.cancel();
       if (Capacitor.isNativePlatform()) {
@@ -712,6 +1381,14 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
           console.warn('Vineet voice listener cleanup failed');
         });
       });
+      audioStreamRef.current?.getTracks().forEach((track) => track.stop());
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        void audioContextRef.current.close();
+      }
+      if (screenWakeLockRef.current && !screenWakeLockRef.current.released) {
+        void screenWakeLockRef.current.release();
+      }
+      for (const complete of [...browserSpeechCompletions]) complete();
     };
   }, []);
 
@@ -754,7 +1431,7 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
             </div>
             <button
               type="button"
-              onClick={() => setMessages([])}
+              onClick={() => updateMessages(() => [])}
               disabled={isLoading || messages.length === 0}
               aria-label="Clear conversation"
               title="Clear conversation"
@@ -945,6 +1622,7 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
           <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto overscroll-contain px-5 py-5 text-center sm:px-8">
             <div
               className={`vineet-voice-orb mb-7 ${voiceState}`}
+              ref={orbRef}
               aria-hidden="true"
             >
               <span className="vineet-voice-orb-ring vineet-voice-orb-ring-one" />
@@ -954,34 +1632,64 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
               </div>
             </div>
 
-            <p className="mb-2 inline-flex items-center gap-2 rounded-full border border-cream-400/20 bg-charcoal-800/80 px-3 py-1.5 text-xs font-medium text-cream-300">
-              <span className={`h-1.5 w-1.5 rounded-full ${voiceState === 'error' ? 'bg-rust-400' : 'bg-cream-400'}`} />
-              {voiceState === 'ready' && 'Ready'}
+            <p
+              className="mb-2 inline-flex items-center gap-2 rounded-full border border-cream-400/20 bg-charcoal-800/80 px-3 py-1.5 text-xs font-medium text-cream-300"
+              aria-live="polite"
+            >
+              {(voiceState === 'connecting' || voiceState === 'processing' || voiceState === 'reconnecting') && (
+                <LoaderCircle size={13} className="animate-spin text-cream-400" />
+              )}
+              {voiceState === 'listening' && <Mic size={13} className="text-cream-400" />}
+              {voiceState === 'user-speaking' && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cream-400" />}
+              {voiceState === 'assistant-speaking' && <Volume2 size={13} className="text-cream-400" />}
+              {voiceState === 'error' && <AlertCircle size={13} className="text-rust-400" />}
+              {voiceState === 'idle' && 'Ready'}
+              {voiceState === 'connecting' && 'Connecting'}
               {voiceState === 'listening' && 'Listening'}
+              {voiceState === 'user-speaking' && 'Listening to you'}
               {voiceState === 'processing' && 'Thinking'}
-              {voiceState === 'speaking' && 'Speaking'}
+              {voiceState === 'assistant-speaking' && 'Speaking'}
+              {voiceState === 'reconnecting' && 'Listening again'}
+              {voiceState === 'ended' && 'Conversation ended'}
               {voiceState === 'error' && 'Voice unavailable'}
             </p>
             <h3 className="font-heading text-2xl font-semibold text-cream-50 sm:text-3xl">
-              {voiceState === 'ready' && 'What are you craving?'}
+              {voiceState === 'idle' && 'What are you craving?'}
+              {voiceState === 'connecting' && 'Connecting to Vineet…'}
               {voiceState === 'listening' && 'I’m listening'}
-              {voiceState === 'processing' && 'One moment…'}
-              {voiceState === 'speaking' && 'Here’s what I think'}
+              {voiceState === 'user-speaking' && 'Go ahead, I’m listening'}
+              {voiceState === 'processing' && 'Thinking…'}
+              {voiceState === 'assistant-speaking' && 'Here’s what I think'}
+              {voiceState === 'reconnecting' && 'Listening again…'}
+              {voiceState === 'ended' && 'Conversation ended'}
               {voiceState === 'error' && 'Let’s try that again'}
             </h3>
             <p className={`mt-2 flex max-w-md items-center justify-center gap-2 text-sm leading-relaxed ${
               voiceState === 'error' ? 'text-rust-200' : 'text-charcoal-300'
             }`}>
-              {voiceState === 'error' && <AlertCircle size={16} className="shrink-0" />}
-              {voiceState === 'ready' && 'Tap the microphone and talk naturally in English, Hindi, or Hinglish.'}
-              {voiceState === 'listening' && 'Speak when you’re ready. Tap the microphone again when you’re done.'}
-              {voiceState === 'processing' && 'Vineet is preparing a reply using your conversation.'}
-              {voiceState === 'speaking' && 'Vineet is replying aloud. You can stop playback with the button below.'}
+              {voiceState === 'idle' && 'Start a voice session and talk naturally in English, Hindi, or Hinglish.'}
+              {voiceState === 'connecting' && 'Getting the microphone and voice session ready.'}
+              {voiceState === 'listening' && 'Speak naturally; Vineet listens again after each reply.'}
+              {voiceState === 'user-speaking' && 'You can finish your thought whenever you’re ready.'}
+              {voiceState === 'processing' && 'Vineet is preparing a concise spoken reply.'}
+              {voiceState === 'assistant-speaking' && 'Interrupt naturally at any time; Vineet will stop and listen.'}
+              {voiceState === 'reconnecting' && 'Reopening speech recognition automatically.'}
+              {voiceState === 'ended' && 'You can return to chat whenever you like.'}
               {voiceState === 'error' && (voiceError || 'Voice input is temporarily unavailable.')}
             </p>
 
+            {voiceError && voiceState !== 'error' && (
+              <p className="mt-4 flex max-w-md items-center gap-2 rounded-xl border border-rust-400/30 bg-rust-500/10 px-3 py-2 text-left text-xs leading-relaxed text-rust-200">
+                <AlertCircle size={16} className="shrink-0" />
+                {voiceError}
+              </p>
+            )}
+
             {voiceTranscript && (
-              <div className="mt-6 max-h-40 w-full max-w-xl overflow-y-auto rounded-2xl border border-charcoal-700 bg-charcoal-900/80 px-4 py-3 text-left">
+              <div
+                className="mt-6 max-h-40 w-full max-w-xl overflow-y-auto rounded-2xl border border-charcoal-700 bg-charcoal-900/80 px-4 py-3 text-left"
+                aria-live="polite"
+              >
                 <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-cream-400">
                   {voiceSpeaker === 'user' ? 'You said' : 'Vineet'}
                 </p>
@@ -990,15 +1698,23 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
                 </p>
               </div>
             )}
-
+            {voiceMenuResults.length > 0 && (
+              <div className="mt-4 w-full max-w-xl text-left">
+                <MenuResults
+                  groups={voiceMenuResults}
+                  onAdd={addToCart}
+                  getQuantity={getQuantity}
+                />
+              </div>
+            )}
           </main>
 
           <footer className="flex shrink-0 flex-col items-center border-t border-charcoal-700/80 bg-charcoal-950/90 px-4 pb-4 pt-4 sm:pb-6">
             <div className="mb-4 flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setVoiceLanguage('en-IN')}
-                disabled={voiceState === 'listening'}
+                onClick={() => selectVoiceLanguage('en-IN')}
+                disabled={voiceState === 'user-speaking' || voiceState === 'processing'}
                 aria-pressed={voiceLanguage === 'en-IN'}
                 className={`rounded-full border px-3 py-1.5 text-xs transition-colors disabled:opacity-50 ${
                   voiceLanguage === 'en-IN'
@@ -1010,8 +1726,8 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
               </button>
               <button
                 type="button"
-                onClick={() => setVoiceLanguage('hi-IN')}
-                disabled={voiceState === 'listening'}
+                onClick={() => selectVoiceLanguage('hi-IN')}
+                disabled={voiceState === 'user-speaking' || voiceState === 'processing'}
                 aria-pressed={voiceLanguage === 'hi-IN'}
                 className={`rounded-full border px-3 py-1.5 text-xs transition-colors disabled:opacity-50 ${
                   voiceLanguage === 'hi-IN'
@@ -1022,40 +1738,25 @@ export default function BhukkadAssistant({ onOpenChange }: BhukkadAssistantProps
                 हिन्दी
               </button>
             </div>
+            {voiceState === 'error' && (
+              <button
+                type="button"
+                onClick={() => void startVoiceSession()}
+                className="mb-3 min-h-11 rounded-full border border-cream-400/40 px-5 text-sm font-semibold text-cream-200 transition-colors hover:bg-cream-400/10"
+              >
+                Try Voice Again
+              </button>
+            )}
             <button
               type="button"
-              onClick={handleVoiceControl}
-              disabled={voiceState === 'processing' || isLoading}
-              aria-label={
-                voiceState === 'listening'
-                  ? 'Stop listening'
-                  : voiceState === 'speaking'
-                    ? 'Stop speaking'
-                    : 'Start listening'
-              }
-              title={
-                voiceState === 'listening'
-                  ? 'Stop listening'
-                  : voiceState === 'speaking'
-                    ? 'Stop speaking'
-                    : 'Start listening'
-              }
-              className={`flex h-[4.5rem] w-[4.5rem] items-center justify-center rounded-full border border-cream-200/20 bg-cream-400 text-charcoal-950 shadow-[0_0_35px_rgba(218,179,105,0.2)] transition-all hover:scale-105 hover:bg-cream-300 disabled:cursor-wait disabled:opacity-60 ${
-                voiceState === 'listening' ? 'animate-pulse' : ''
-              }`}
+              onClick={endVoiceSession}
+              className="flex min-h-12 items-center justify-center gap-2 rounded-full border border-rust-400/40 bg-rust-500/10 px-6 text-sm font-semibold text-rust-200 transition-colors hover:bg-rust-500/20"
             >
-              {voiceState === 'processing' ? (
-                <LoaderCircle size={26} className="animate-spin" />
-              ) : voiceState === 'listening' ? (
-                <MicOff size={25} />
-              ) : voiceState === 'speaking' ? (
-                <Volume2 size={25} />
-              ) : (
-                <Mic size={25} />
-              )}
+              <X size={17} />
+              End Conversation
             </button>
-            <p className="mt-3 text-xs text-charcoal-400">
-              {voiceState === 'listening' ? 'Tap to finish speaking' : 'Only the recognized transcript is sent to chat'}
+            <p className="mt-3 text-center text-[11px] text-charcoal-400">
+              Stays active until you end it · only recognized text goes to chat
             </p>
           </footer>
         </div>

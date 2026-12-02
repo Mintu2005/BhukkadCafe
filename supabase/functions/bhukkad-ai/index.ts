@@ -69,6 +69,8 @@ Use only descriptions present in the menu for ingredient, dietary, allergen, spi
 Relevant live menu context (when provided):
 `;
 
+const voiceModeInstructions = `\n\nVoice conversation style: speak in concise, natural, conversational language, usually one to three short sentences. Match the user's Hindi, Hinglish, or English without formal textbook phrasing. Do not repeat their question. Avoid markdown, emojis, URLs, code, headings, and long lists; ask at most one useful follow-up question. Keep all menu facts and prices grounded in the supplied live menu context.`;
+
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -391,13 +393,13 @@ async function handleRequest(request: Request): Promise<Response> {
     return jsonResponse({ error: 'Method not allowed.' }, 405);
   }
 
-  let payload: { messages?: unknown };
+  let payload: { messages?: unknown; voiceMode?: unknown; stream?: unknown };
   try {
     const body: unknown = await request.json();
     if (typeof body !== 'object' || body === null) {
       return jsonResponse({ error: 'Request body must be a JSON object.' }, 400);
     }
-    payload = body as { messages?: unknown };
+    payload = body as { messages?: unknown; voiceMode?: unknown; stream?: unknown };
   } catch {
     return jsonResponse({ error: 'Request body must be valid JSON.' }, 400);
   }
@@ -465,12 +467,14 @@ async function handleRequest(request: Request): Promise<Response> {
     }
 
     const menuContext = getRelevantMenuContext(latestMessage.content, categories, menuItems);
+    const voiceMode = payload.voiceMode === true;
+    const streamRequested = voiceMode && payload.stream === true;
     const providerMessages = [
       {
         role: 'system',
         content: menuContext
-          ? `${systemInstructions}\n${JSON.stringify(menuContext)}`
-          : systemInstructions,
+          ? `${systemInstructions}${voiceMode ? voiceModeInstructions : ''}\n${JSON.stringify(menuContext)}`
+          : `${systemInstructions}${voiceMode ? voiceModeInstructions : ''}`,
       },
       ...messages,
     ];
@@ -485,6 +489,7 @@ async function handleRequest(request: Request): Promise<Response> {
         model: 'openai/gpt-oss-20b',
         temperature: 0.6,
         max_completion_tokens: 600,
+        ...(streamRequested ? { stream: true } : {}),
         messages: providerMessages,
       }),
     });
@@ -526,6 +531,22 @@ async function handleRequest(request: Request): Promise<Response> {
         },
         payloadTooLarge ? 413 : rateLimited ? 429 : 502
       );
+    }
+
+    if (streamRequested) {
+      if (!groqResponse.body) {
+        console.error('Bhukkad AI received an empty streaming response from Groq.');
+        return jsonResponse({ error: 'Bhukkad AI could not prepare a reply. Please try again.' }, 502);
+      }
+      return new Response(groqResponse.body, {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          'X-Accel-Buffering': 'no',
+        },
+      });
     }
 
     const result = await groqResponse.json();
