@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { fetchCategories, fetchPopularItems, fetchCategoryImages } from '@/lib/menu-service';
 import { fetchTodayOffers, fetchTodayOffersSetting } from '@/lib/offers-service';
+import { useCafeStatus } from '@/lib/cafe-status-service';
 import { getOptimizedImageUrl, DEFAULT_FOOD_IMAGE } from '@/lib/image-utils';
 import type { MenuItem, Category, Offer } from '@/lib/types';
 import QuantitySelector from '@/components/QuantitySelector';
@@ -168,6 +169,7 @@ function HomeFoodCard({ item, onClick }: HomeFoodCardProps) {
 }
 
 export default function HomePage({ onNavigate, onItemSelect }: HomePageProps) {
+  const { isOpen: isCafeOpen } = useCafeStatus();
   const [popularItems, setPopularItems] = useState<MenuItem[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [categoryImages, setCategoryImages] = useState<Record<string, string>>({});
@@ -225,6 +227,23 @@ export default function HomePage({ onNavigate, onItemSelect }: HomePageProps) {
 
   return (
     <div className="animate-fade-in touch-pan-y">
+      {/* Closed announcement banner */}
+      {!isCafeOpen && (
+        <div className="bg-rust-500/15 border-b border-rust-500/30 px-4 py-2.5 sm:py-3 flex items-center justify-between gap-3 sticky top-0 z-30 backdrop-blur-md">
+          <div className="flex items-center gap-2.5 min-w-0 max-w-6xl mx-auto w-full justify-between">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full bg-rust-400 flex-shrink-0" />
+              <p className="text-rust-300 font-heading font-semibold text-xs sm:text-sm truncate">
+                Bhukkad Cafe is currently closed and is not accepting orders.
+              </p>
+            </div>
+            <span className="bg-rust-400/20 text-rust-300 border border-rust-400/30 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider flex-shrink-0">
+              Browsing Only
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Hero Section */}
       <section className="relative min-h-[75vh] flex items-center justify-center overflow-hidden hero-warm">
         {/* Background image */}

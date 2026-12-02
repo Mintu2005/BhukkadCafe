@@ -1,206 +1,291 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { supabase } from '@/lib/supabase';
 import type { Order, OrderStatus } from '@/lib/types';
-import { ORDER_STATUS_LABELS } from '@/lib/types';
+import {
+  ORDER_STATUS_LABELS,
+  ORDER_TYPE_LABELS,
+  PAYMENT_STATUS_LABELS,
+  PAYMENT_METHOD_LABELS,
+} from '@/lib/types';
+import { getStoredOrderTokens, normalizeOrder, getOrderTrackingSteps, getActiveStepIndex } from '@/lib/order-utils';
+import { useCart } from '@/lib/cart-context';
 import type { PageId } from '@/components/BottomNav';
-import { ClipboardList, ChevronRight, Clock, ShoppingBag, Utensils, Loader2, ArrowRight } from 'lucide-react';
+import {
+  ClipboardList,
+  ChevronRight,
+  Clock,
+  ShoppingBag,
+  Utensils,
+  Truck,
+  Loader2,
+  ArrowRight,
+  RotateCcw,
+  CheckCircle2,
+  XCircle,
+  Banknote,
+  Search,
+  Receipt,
+  Phone,
+  Package,
+  Bell,
+  ChefHat,
+  ArrowLeft,
+} from 'lucide-react';
 import { getWhatsAppUrl } from '@/lib/whatsapp';
 
 interface OrdersPageProps {
-  onNavigate: (page: PageId) => void;
+  onNavigate: (page: PageId, params?: Record<string, unknown>) => void;
   onTrackOrder: (order: Order | null) => void;
   trackOrder?: Order | null;
 }
 
-const STATUS_COLORS: Record<OrderStatus, string> = {
-  pending: 'text-gold-400 bg-gold-400/10',
-  accepted: 'text-cream-400 bg-cream-400/10',
-  preparing: 'text-cream-400 bg-cream-400/10',
-  ready: 'text-green-400 bg-green-400/10',
-  completed: 'text-charcoal-300 bg-charcoal-700/50',
-  rejected: 'text-rust-400 bg-rust-400/10',
+const STATUS_BADGES: Record<string, string> = {
+  pending: 'text-gold-400 bg-gold-400/10 border-gold-400/20',
+  confirmed: 'text-cream-300 bg-cream-400/10 border-cream-400/20',
+  accepted: 'text-cream-300 bg-cream-400/10 border-cream-400/20',
+  preparing: 'text-cream-400 bg-cream-400/15 border-cream-400/30',
+  ready: 'text-green-400 bg-green-400/10 border-green-400/20',
+  out_for_delivery: 'text-blue-400 bg-blue-400/10 border-blue-400/20',
+  delivered: 'text-charcoal-300 bg-charcoal-700/60 border-charcoal-700',
+  completed: 'text-charcoal-300 bg-charcoal-700/60 border-charcoal-700',
+  rejected: 'text-rust-400 bg-rust-400/10 border-rust-400/20',
+  cancelled: 'text-rust-400 bg-rust-400/10 border-rust-400/20',
 };
 
 export default function OrdersPage({ onNavigate, onTrackOrder, trackOrder }: OrdersPageProps) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
-  const [mobileSearch, setMobileSearch] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const { addToCart } = useCart();
+
+  const fetchOrders = useCallback(async () => {
+    setLoading(true);
+    const tokens = getStoredOrderTokens();
+    const sessionToken = typeof window !== 'undefined' ? sessionStorage.getItem('last_view_token') : null;
+    const allTokens = Array.from(new Set([...(sessionToken ? [sessionToken] : []), ...tokens]));
+
+    if (allTokens.length === 0) {
+      setOrders([]);
+      setLoading(false);
+      return;
+    }
+
+    try {
+      const orderPromises = allTokens.map(async (token) => {
+        try {
+          const { data, error } = await supabase.rpc('get_order_by_token', { p_view_token: token });
+          if (!error && data) {
+            const resp = Array.isArray(data) ? data[0] : data;
+            if (resp && resp.order) {
+              const o = resp.order;
+              const items = resp.items || [];
+              const raw = {
+                ...o,
+                order_items: items.map((it: any, idx: number) => ({
+                  id: `${it.menu_item_id}-${idx}`,
+                  order_id: o.id,
+                  menu_item_id: it.menu_item_id,
+                  item_name: it.item_name,
+                  price: it.unit_price,
+                  quantity: it.quantity,
+                })),
+                status_history: resp.history || [],
+              };
+              return normalizeOrder(raw);
+            }
+          }
+        } catch {
+          // ignore individual token error
+        }
+        return null;
+      });
+
+      const results = await Promise.all(orderPromises);
+      const validOrders = results.filter((o): o is Order => o !== null);
+      // Sort newest first
+      validOrders.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      setOrders(validOrders);
+    } catch {
+      setOrders([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     fetchOrders();
-  }, []);
+  }, [fetchOrders]);
 
-  const fetchOrders = async () => {
-    setLoading(true);
-    try {
-      // Do not perform broad anonymous SELECTs. Load only the last order for this session if available.
-      const viewToken = sessionStorage.getItem('last_view_token');
-      if (!viewToken) {
-        setOrders([]);
-        setLoading(false);
-        return;
-      }
-
-      const { data, error } = await supabase.rpc('get_order_by_token', { p_view_token: viewToken });
-      if (!error && data) {
-        const resp = Array.isArray(data) ? data[0] : data;
-        if (resp && resp.order) {
-          const o = resp.order;
-          const items = resp.items || [];
-          const mappedOrder: Order = {
-            id: o.id,
-            order_number: o.order_number,
-            customer_name: o.customer_name,
-            mobile_number: o.mobile_number,
-            order_type: o.order_type,
-            table_number: o.table_number,
-            special_instructions: o.special_instructions,
-            status: o.status,
-            subtotal: o.subtotal,
-            total: o.total,
-            estimated_minutes: o.estimated_minutes,
-            created_at: o.created_at,
-            updated_at: o.updated_at,
-            order_items: items.map((it: any, idx: number) => ({
-              id: `${it.menu_item_id}-${idx}`,
-              order_id: o.id,
-              menu_item_id: it.menu_item_id,
-              item_name: it.item_name,
-              price: it.unit_price,
-              quantity: it.quantity,
-            })),
-          };
-          setOrders([mappedOrder]);
-        } else {
-          setOrders([]);
-        }
-      } else {
-        setOrders([]);
-      }
-    } catch (e) {
-      setOrders([]);
-    }
-    setLoading(false);
-  };
-
-  // Show track order view if an order is selected
+  // If trackOrder is active, show the tracking view
   if (trackOrder) {
-    return <TrackOrderView order={trackOrder} onBack={() => onTrackOrder(null)} />;
+    return <TrackOrderView order={trackOrder} onBack={() => onTrackOrder(null)} onNavigate={onNavigate} />;
   }
 
-  const filteredOrders = mobileSearch.trim()
+  const handleReorder = (order: Order) => {
+    if (!order.order_items || order.order_items.length === 0) return;
+    for (const item of order.order_items) {
+      addToCart(
+        {
+          id: item.menu_item_id || String(Math.random()),
+          category_id: null,
+          name: item.item_name,
+          description: null,
+          price: Number(item.price),
+          image_url: null,
+          is_popular: false,
+          is_available: true,
+          display_order: 0,
+          created_at: new Date().toISOString(),
+        },
+        item.quantity
+      );
+    }
+    onNavigate('cart');
+  };
+
+  const filteredOrders = searchQuery.trim()
     ? orders.filter(
         (o) =>
-          o.order_number.toLowerCase().includes(mobileSearch.toLowerCase()) ||
-          o.mobile_number.includes(mobileSearch.replace(/\s/g, ''))
+          o.order_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
+          o.mobile_number.includes(searchQuery.replace(/\D/g, '')) ||
+          o.customer_name.toLowerCase().includes(searchQuery.toLowerCase())
       )
     : orders;
 
   return (
     <div className="animate-fade-in pb-28 md:pb-12 touch-pan-y">
       <div className="max-w-3xl mx-auto px-4 sm:px-6 pt-4">
-        <h1 className="font-heading font-bold text-2xl sm:text-3xl text-cream-50 mb-1">Your Orders</h1>
-        <p className="text-charcoal-400 text-sm mb-4">Track and view all your orders</p>
+        <div className="flex items-center justify-between mb-2">
+          <div>
+            <h1 className="font-heading font-bold text-2xl sm:text-3xl text-cream-50">My Orders</h1>
+            <p className="text-charcoal-400 text-xs sm:text-sm mt-0.5">Track active orders & view order history</p>
+          </div>
+          <button
+            onClick={fetchOrders}
+            className="text-xs text-cream-400 hover:text-cream-300 font-medium bg-charcoal-800 px-3 py-1.5 rounded-full border border-charcoal-700/50 transition-colors"
+          >
+            Refresh
+          </button>
+        </div>
 
-        {/* Search by order number or mobile */}
-        <div className="relative mb-4">
+        {/* Search Bar */}
+        <div className="relative my-4">
+          <Search size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-charcoal-400" />
           <input
             type="text"
-            value={mobileSearch}
-            onChange={(e) => setMobileSearch(e.target.value)}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search by order number or mobile..."
-            className="w-full bg-charcoal-800 text-cream-50 placeholder-charcoal-500 text-sm rounded-full px-4 py-3 border border-charcoal-700/50 focus:border-cream-400/50 focus:outline-none transition-colors"
+            className="w-full bg-charcoal-800 text-cream-50 placeholder-charcoal-500 text-sm rounded-full pl-11 pr-4 py-3 border border-charcoal-700/50 focus:border-cream-400/50 focus:outline-none transition-colors"
           />
         </div>
 
         {loading ? (
-          <div className="flex items-center justify-center py-12">
-            <Loader2 size={28} className="animate-spin text-charcoal-500" />
+          <div className="flex flex-col items-center justify-center py-16 gap-3">
+            <Loader2 size={30} className="animate-spin text-cream-400" />
+            <p className="text-charcoal-400 text-xs">Loading your orders...</p>
           </div>
         ) : filteredOrders.length === 0 ? (
           <div className="text-center py-16">
-            <div className="w-20 h-20 rounded-full bg-charcoal-800 flex items-center justify-center mx-auto mb-4">
+            <div className="w-20 h-20 rounded-full bg-charcoal-800 flex items-center justify-center mx-auto mb-4 border border-charcoal-700/40">
               <ClipboardList size={32} className="text-charcoal-500" />
             </div>
-            <h3 className="font-heading font-semibold text-cream-50 text-lg">No orders yet</h3>
-            <p className="text-charcoal-400 text-sm mt-1 mb-4">Your order history will appear here</p>
+            <h3 className="font-heading font-semibold text-cream-50 text-lg">No orders found</h3>
+            <p className="text-charcoal-400 text-xs sm:text-sm mt-1 mb-6">
+              {searchQuery ? 'No orders match your search query.' : 'Your placed orders will automatically appear here.'}
+            </p>
             <button
               onClick={() => onNavigate('menu')}
-              className="inline-flex items-center gap-2 bg-cream-400 text-charcoal-900 font-bold text-sm px-6 py-3 rounded-full hover:bg-cream-300 transition-colors"
+              className="inline-flex items-center gap-2 bg-cream-400 text-charcoal-900 font-bold text-sm px-6 py-3 rounded-full hover:bg-cream-300 transition-colors shadow-lg shadow-cream-400/10"
             >
-              Start Ordering
+              Browse Menu
               <ArrowRight size={16} strokeWidth={2.5} />
             </button>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="space-y-4">
             {filteredOrders.map((order) => {
               const itemCount = order.order_items?.reduce((sum, oi) => sum + oi.quantity, 0) ?? 0;
               const date = new Date(order.created_at);
               const dateStr = date.toLocaleDateString('en-IN', {
                 day: 'numeric',
                 month: 'short',
-                hour: '2-digit',
-                minute: '2-digit',
+                year: 'numeric',
               });
+              const timeStr = date.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+              const isDelivered = order.status === 'delivered' || order.status === 'completed';
 
               return (
                 <div
                   key={order.id}
-                  onClick={() => onTrackOrder(order)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onTrackOrder(order);
-                    }
-                  }}
-                  role="button"
-                  tabIndex={0}
-                  className="w-full text-left bg-charcoal-800 rounded-2xl p-4 border border-charcoal-700/30 hover:border-charcoal-600 transition-all duration-200 hover:shadow-lg group cursor-pointer focus:outline-none focus:border-cream-400/50"
+                  className="bg-charcoal-800 rounded-2xl p-4 sm:p-5 border border-charcoal-700/40 hover:border-charcoal-600 transition-all shadow-md shadow-black/20"
                 >
-                  <div className="flex items-start justify-between gap-3 mb-2">
+                  <div className="flex items-start justify-between gap-2 mb-3">
                     <div>
-                      <div className="flex items-center gap-2 mb-1 flex-wrap">
-                        <span className="font-heading font-bold text-cream-50 text-base">{order.order_number}</span>
-                        <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${STATUS_COLORS[order.status]}`}>
-                          {ORDER_STATUS_LABELS[order.status]}
+                      <div className="flex items-center gap-2">
+                        <span className="font-heading font-bold text-base sm:text-lg text-cream-50">
+                          {order.order_number}
+                        </span>
+                        <span
+                          className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${
+                            STATUS_BADGES[order.status] || 'text-charcoal-300 bg-charcoal-700'
+                          }`}
+                        >
+                          {ORDER_STATUS_LABELS[order.status] || order.status}
                         </span>
                       </div>
-                      <p className="text-charcoal-400 text-xs flex items-center gap-1">
-                        <Clock size={12} />
-                        {dateStr}
+                      <p className="text-charcoal-400 text-xs mt-0.5">
+                        {dateStr} at {timeStr} • {ORDER_TYPE_LABELS[order.order_type]}
                       </p>
                     </div>
-                    <ChevronRight size={20} className="text-charcoal-500 group-hover:text-cream-300 group-hover:translate-x-0.5 transition-all flex-shrink-0" />
+
+                    <div className="text-right">
+                      <span className="font-heading font-extrabold text-base sm:text-lg text-gold-300">
+                        ₹{order.total.toFixed(2)}
+                      </span>
+                      <p className="text-[11px] text-charcoal-400">
+                        {order.payment_method === 'qr' ? 'UPI QR' : 'Cash'}
+                      </p>
+                    </div>
                   </div>
 
-                  <div className="flex items-center gap-2 sm:gap-3 text-xs text-charcoal-300 flex-wrap">
-                    <span className="flex items-center gap-1">
-                      {order.order_type === 'dine_in' ? <Utensils size={13} /> : <ShoppingBag size={13} />}
-                      {order.order_type === 'dine_in' ? 'Dine In' : 'Takeaway'}
-                    </span>
-                    <span>•</span>
-                    <span>{itemCount} item{itemCount !== 1 ? 's' : ''}</span>
-                    <span>•</span>
-                    <span className="text-cream-400 font-bold">&#8377;{order.total}</span>
+                  {/* Items summary */}
+                  <div className="bg-charcoal-900/70 rounded-xl p-3 mb-3 border border-charcoal-700/40 text-xs">
+                    <div className="text-charcoal-200 line-clamp-2">
+                      {order.order_items && order.order_items.length > 0 ? (
+                        order.order_items.map((oi, i) => (
+                          <span key={oi.id || i}>
+                            {oi.quantity}x {oi.item_name}
+                            {i < (order.order_items?.length || 0) - 1 ? ', ' : ''}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-charcoal-400">Order items</span>
+                      )}
+                    </div>
+                    {order.order_type === 'delivery' && order.delivery_address && (
+                      <p className="text-charcoal-400 text-[11px] mt-1.5 truncate">
+                        Deliver to: {order.delivery_address}
+                      </p>
+                    )}
                   </div>
 
-                  {order.order_items && order.order_items.length > 0 && (
-                    <p className="text-charcoal-400 text-xs mt-2 truncate">
-                      {order.order_items.map((oi) => `${oi.quantity}× ${oi.item_name}`).join(', ')}
-                    </p>
-                  )}
-                  <div className="mt-3 flex gap-2">
+                  {/* Actions */}
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-charcoal-700/40">
                     <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const url = getWhatsAppUrl(order as Order);
-                        window.open(url, '_blank');
-                      }}
-                      className="text-xs sm:text-sm bg-green-500 hover:bg-green-600 text-white px-3 py-1.5 sm:py-2 rounded-full flex items-center gap-1.5 transition-colors"
+                      onClick={() => handleReorder(order)}
+                      className="text-xs text-cream-300 hover:text-cream-100 flex items-center gap-1.5 font-medium py-1.5 px-3 rounded-lg hover:bg-charcoal-700/50 transition-colors"
                     >
-                      📱 Get Bill on WhatsApp
+                      <RotateCcw size={13} />
+                      Reorder Items
+                    </button>
+
+                    <button
+                      onClick={() => onTrackOrder(order)}
+                      className="bg-cream-400 hover:bg-cream-300 text-charcoal-900 text-xs font-bold px-4 py-2 rounded-full flex items-center gap-1.5 transition-all active:scale-95 shadow-md shadow-cream-400/10"
+                    >
+                      {isDelivered ? 'View Receipt' : 'Live Track'}
+                      <ChevronRight size={14} />
                     </button>
                   </div>
                 </div>
@@ -213,148 +298,142 @@ export default function OrdersPage({ onNavigate, onTrackOrder, trackOrder }: Ord
   );
 }
 
-function TrackOrderView({ order, onBack }: { order: Order; onBack: () => void }) {
-  const [currentOrder, setCurrentOrder] = useState(order);
-  const orderId = order?.id;
-  const viewToken = (order as any)?.view_token;
+// Sub-component: Live Track View for a specific order
+function TrackOrderView({
+  order,
+  onBack,
+  onNavigate,
+}: {
+  order: Order;
+  onBack: () => void;
+  onNavigate: (page: PageId) => void;
+}) {
+  const [currentOrder, setCurrentOrder] = useState<Order>(order);
+  const steps = getOrderTrackingSteps(currentOrder.order_type);
+  const currentStepIndex = getActiveStepIndex(currentOrder.status, steps);
+  const isDelivered = currentOrder.status === 'delivered' || currentOrder.status === 'completed';
 
   useEffect(() => {
-    setCurrentOrder(order);
-  }, [order]);
-
-  useEffect(() => {
-    const poll = async () => {
+    // Live update poller
+    const checkStatus = async () => {
       try {
-        const token = viewToken || sessionStorage.getItem('last_view_token');
-        if (!token) return;
-        const { data, error } = await supabase.rpc('get_order_by_token', { p_view_token: token });
-        if (error) return;
-        const resp = Array.isArray(data) ? data[0] : data;
-        if (!resp) return;
-        const o = resp.order;
-        const items = resp.items || [];
-        const mappedOrder: Order = {
-          id: o.id,
-          order_number: o.order_number,
-          customer_name: o.customer_name,
-          mobile_number: o.mobile_number,
-          order_type: o.order_type,
-          table_number: o.table_number,
-          special_instructions: o.special_instructions,
-          status: o.status,
-          subtotal: o.subtotal,
-          total: o.total,
-          estimated_minutes: o.estimated_minutes,
-          created_at: o.created_at,
-          updated_at: o.updated_at,
-          order_items: items.map((it: any, idx: number) => ({
-            id: `${it.menu_item_id}-${idx}`,
-            order_id: o.id,
-            menu_item_id: it.menu_item_id,
-            item_name: it.item_name,
-            price: it.unit_price,
-            quantity: it.quantity,
-          })),
-        };
-        setCurrentOrder(mappedOrder);
-      } catch (e) {
+        const viewToken = (order as any).view_token || sessionStorage.getItem('last_view_token') || order.id;
+        const { data } = await supabase.rpc('get_order_by_token', { p_view_token: viewToken });
+        if (data) {
+          const resp = Array.isArray(data) ? data[0] : data;
+          if (resp?.order) {
+            setCurrentOrder(
+              normalizeOrder({
+                ...resp.order,
+                order_items: resp.items || [],
+                status_history: resp.history || [],
+              })
+            );
+          }
+        }
+      } catch {
         // ignore
       }
     };
-    poll();
-    const interval = setInterval(poll, 5000);
+    checkStatus();
+    const interval = setInterval(checkStatus, 5000);
     return () => clearInterval(interval);
-  }, [orderId, viewToken]);
+  }, [order.id]);
+
+  const STATUS_ICONS: Record<string, typeof Clock> = {
+    pending: Clock,
+    confirmed: CheckCircle2,
+    accepted: CheckCircle2,
+    preparing: ChefHat,
+    ready: Bell,
+    out_for_delivery: Truck,
+    delivered: Package,
+    completed: Package,
+  };
 
   return (
-    <div className="animate-fade-in pb-28 md:pb-12">
+    <div className="animate-fade-in pb-28 md:pb-12 touch-pan-y">
       <div className="max-w-2xl mx-auto px-4 sm:px-6 pt-4">
         <button
           onClick={onBack}
-          className="text-charcoal-300 hover:text-cream-200 text-sm font-medium mb-4 transition-colors"
+          className="flex items-center gap-1.5 text-charcoal-300 hover:text-cream-200 text-sm font-medium mb-4 transition-colors"
         >
-          ← Back to Orders
+          <ArrowLeft size={16} />
+          Back to All Orders
         </button>
 
-        <div className="bg-charcoal-800 rounded-2xl p-5 border border-charcoal-700/30 mb-4">
-          <div className="flex items-center justify-between mb-4">
+        <div className="bg-charcoal-800 rounded-2xl p-5 border border-charcoal-700/40 mb-4 shadow-lg shadow-black/20">
+          <div className="flex items-center justify-between mb-4 pb-3 border-b border-charcoal-700/50">
             <div>
-              <h2 className="font-heading font-bold text-xl text-cream-50">{currentOrder.order_number}</h2>
-              <p className="text-charcoal-400 text-xs mt-0.5">
-                {new Date(currentOrder.created_at).toLocaleDateString('en-IN', {
-                  day: 'numeric',
-                  month: 'short',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </p>
+              <span className="text-xs text-charcoal-400">Tracking Order</span>
+              <h1 className="font-heading font-extrabold text-2xl text-cream-400">{currentOrder.order_number}</h1>
             </div>
-            <span className={`text-xs font-bold px-3 py-1.5 rounded-full ${STATUS_COLORS[currentOrder.status]}`}>
-              {ORDER_STATUS_LABELS[currentOrder.status]}
+            <span
+              className={`text-xs font-semibold px-3 py-1 rounded-full border ${
+                STATUS_BADGES[currentOrder.status] || 'text-charcoal-300 bg-charcoal-700'
+              }`}
+            >
+              {ORDER_STATUS_LABELS[currentOrder.status] || currentOrder.status}
             </span>
           </div>
 
-          {/* Customer info */}
-          <div className="grid grid-cols-2 gap-3 mb-4">
-            <div className="bg-charcoal-900 rounded-xl p-3">
-              <p className="text-charcoal-400 text-xs mb-0.5">Customer</p>
-              <p className="text-cream-50 font-medium text-sm">{currentOrder.customer_name}</p>
-            </div>
-            <div className="bg-charcoal-900 rounded-xl p-3">
-              <p className="text-charcoal-400 text-xs mb-0.5">Mobile</p>
-              <p className="text-cream-50 font-medium text-sm">+91 {currentOrder.mobile_number}</p>
-            </div>
-            <div className="bg-charcoal-900 rounded-xl p-3">
-              <p className="text-charcoal-400 text-xs mb-0.5">Type</p>
-              <p className="text-cream-50 font-medium text-sm capitalize">
-                {currentOrder.order_type === 'dine_in' ? 'Dine In' : 'Takeaway'}
-              </p>
-            </div>
-            {currentOrder.table_number && (
-              <div className="bg-charcoal-900 rounded-xl p-3">
-                <p className="text-charcoal-400 text-xs mb-0.5">Table</p>
-                <p className="text-cream-50 font-medium text-sm">{currentOrder.table_number}</p>
-              </div>
-            )}
-          </div>
+          {/* Timeline */}
+          <div className="space-y-0 pl-1 mb-4">
+            {steps.map((stepStatus, index) => {
+              const IconComp = STATUS_ICONS[stepStatus] || Clock;
+              const isCompleted = index < currentStepIndex || (index === currentStepIndex && isDelivered);
+              const isCurrent = index === currentStepIndex && !isDelivered;
+              const isLast = index === steps.length - 1;
 
-          {currentOrder.special_instructions && (
-            <div className="bg-charcoal-900 rounded-xl p-3 mb-4">
-              <p className="text-charcoal-400 text-xs mb-0.5">Special Instructions</p>
-              <p className="text-cream-200 text-sm">{currentOrder.special_instructions}</p>
-            </div>
-          )}
-
-          {/* Items */}
-          <div className="space-y-2 mb-3">
-            {currentOrder.order_items?.map((oi) => (
-              <div key={oi.id} className="flex items-center justify-between text-sm">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="bg-charcoal-700 text-cream-300 text-xs font-bold rounded-full w-6 h-6 flex items-center justify-center flex-shrink-0">
-                    {oi.quantity}
-                  </span>
-                  <span className="text-charcoal-200 truncate">{oi.item_name}</span>
+              return (
+                <div key={stepStatus} className="flex items-start gap-3.5">
+                  <div className="flex flex-col items-center">
+                    <div
+                      className={`w-9 h-9 rounded-full flex items-center justify-center transition-all ${
+                        isCompleted
+                          ? 'bg-cream-400 text-charcoal-900'
+                          : isCurrent
+                          ? 'bg-cream-400/20 text-cream-400 ring-2 ring-cream-400'
+                          : 'bg-charcoal-900 text-charcoal-600 border border-charcoal-700'
+                      }`}
+                    >
+                      <IconComp size={16} />
+                    </div>
+                    {!isLast && (
+                      <div className={`w-0.5 h-7 ${isCompleted ? 'bg-cream-400' : 'bg-charcoal-700/60'}`} />
+                    )}
+                  </div>
+                  <div className="pt-1.5 pb-3">
+                    <p
+                      className={`text-sm font-heading font-semibold ${
+                        isCompleted ? 'text-cream-200' : isCurrent ? 'text-cream-50 font-bold' : 'text-charcoal-500'
+                      }`}
+                    >
+                      {ORDER_STATUS_LABELS[stepStatus] || stepStatus}
+                    </p>
+                    {isCurrent && <p className="text-cream-400 text-[11px] mt-0.5">In progress...</p>}
+                  </div>
                 </div>
-                <span className="text-charcoal-300 flex-shrink-0">&#8377;{oi.price * oi.quantity}</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
-          <div className="border-t border-charcoal-700/50 pt-3 flex justify-between">
-            <span className="text-cream-50 font-heading font-bold text-base">Total</span>
-            <span className="text-cream-400 font-heading font-bold text-lg">&#8377;{currentOrder.total}</span>
+          {/* WhatsApp & Call */}
+          <div className="grid grid-cols-2 gap-3 pt-3 border-t border-charcoal-700/40">
+            <button
+              onClick={() => window.open(getWhatsAppUrl(currentOrder), '_blank')}
+              className="bg-green-600 hover:bg-green-700 text-white font-medium text-xs py-2.5 px-3 rounded-xl transition-colors flex items-center justify-center gap-1.5"
+            >
+              📱 WhatsApp Receipt
+            </button>
+            <a
+              href="tel:+918544723922"
+              className="bg-charcoal-900 hover:bg-charcoal-700 text-cream-200 font-medium text-xs py-2.5 px-3 rounded-xl border border-charcoal-700 transition-colors flex items-center justify-center gap-1.5"
+            >
+              <Phone size={13} className="text-cream-400" />
+              Call Cafe
+            </a>
           </div>
-            <div className="mt-4">
-              <button
-                onClick={() => {
-                  const url = getWhatsAppUrl(currentOrder as Order);
-                  window.open(url, '_blank');
-                }}
-                className="w-full bg-green-500 hover:bg-green-600 text-white font-medium text-sm py-3 rounded-full transition-colors flex items-center justify-center gap-2"
-              >
-                📱 Get Bill on WhatsApp
-              </button>
-            </div>
         </div>
       </div>
     </div>

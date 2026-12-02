@@ -1,9 +1,10 @@
-import { useState, useCallback, lazy, Suspense } from 'react';
+import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { CartProvider } from '@/lib/cart-context';
 import type { MenuItem, Order } from '@/lib/types';
 import TopNav from '@/components/TopNav';
 import BottomNav, { type PageId } from '@/components/BottomNav';
 import FoodDetailModal from '@/components/FoodDetailModal';
+import BhukkadAssistant from '@/components/BhukkadAssistant';
 import HomePage from '@/pages/HomePage';
 import MenuPage from '@/pages/MenuPage';
 import CartPage from '@/pages/CartPage';
@@ -18,8 +19,23 @@ type AppView = 'customer' | 'admin';
 
 function App() {
   const [view, setView] = useState<AppView>(() => {
-    return window.location.hash === '#admin' ? 'admin' : 'customer';
+    if (typeof window === 'undefined') return 'customer';
+    const isHashAdmin = window.location.hash === '#admin';
+    const lastView = localStorage.getItem('bhukkad_last_view');
+    return isHashAdmin || lastView === 'admin' ? 'admin' : 'customer';
   });
+
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash === '#admin') {
+        setView('admin');
+      } else if (!window.location.hash && localStorage.getItem('bhukkad_last_view') !== 'admin') {
+        setView('customer');
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
   const [page, setPage] = useState<PageId>('home');
   const [menuCategory, setMenuCategory] = useState<string | undefined>(undefined);
   const [selectedItem, setSelectedItem] = useState<MenuItem | null>(null);
@@ -121,6 +137,8 @@ function App() {
           onGoToCart={() => handleNavigate('cart')}
         />
 
+        <BhukkadAssistant />
+
         {/* Bottom navigation (mobile only) */}
         <BottomNav currentPage={navPage} onNavigate={handleNavigate} />
 
@@ -129,9 +147,10 @@ function App() {
           <button
             onClick={() => {
               window.location.hash = 'admin';
+              localStorage.setItem('bhukkad_last_view', 'admin');
               setView('admin');
             }}
-            className="fixed bottom-20 right-4 z-40 w-10 h-10 rounded-full bg-charcoal-800 border border-charcoal-700/50 text-charcoal-500 hover:text-cream-300 flex items-center justify-center transition-colors md:bottom-4 md:right-6"
+            className="fixed bottom-20 right-4 z-40 w-10 h-10 rounded-full bg-charcoal-800 border border-charcoal-700/50 text-charcoal-500 hover:text-cream-300 flex items-center justify-center transition-colors md:bottom-4 md:right-24"
             aria-label="Admin access"
             title="Admin"
           >

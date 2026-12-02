@@ -68,5 +68,12 @@ const isValidAnonKey = typeof supabaseAnonKey === 'string' && supabaseAnonKey.le
 
 export const supabase =
   isValidSupabaseUrl && isValidAnonKey
-    ? createClient(supabaseUrl, supabaseAnonKey)
+    ? createClient(supabaseUrl, supabaseAnonKey, {
+        auth: {
+          persistSession: true,
+          autoRefreshToken: true,
+          detectSessionInUrl: false,
+          storage: typeof window !== 'undefined' ? window.localStorage : undefined,
+        },
+      })
     : makeMissingEnvProxy();

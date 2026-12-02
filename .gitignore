@@ -26,3 +26,4 @@ dist-ssr
 .env.production
 # ignore any other env files that shouldn't be committed
 .env.*
+groq-secret.env

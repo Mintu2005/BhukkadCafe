@@ -1,6 +1,7 @@
 import { useEffect, useState, useMemo, useCallback } from 'react';
 import { fetchMenuItems, fetchCategories } from '@/lib/menu-service';
 import { useCart } from '@/lib/cart-context';
+import { useCafeStatus } from '@/lib/cafe-status-service';
 import type { MenuItem, Category } from '@/lib/types';
 import FoodCard from '@/components/FoodCard';
 import { Search, X, ArrowUpDown } from 'lucide-react';
@@ -14,6 +15,7 @@ type SortOption = 'default' | 'price-low' | 'price-high' | 'popular';
 
 export default function MenuPage({ onItemSelect, initialCategory }: MenuPageProps) {
   const { getQuantity } = useCart();
+  const { isOpen: isCafeOpen } = useCafeStatus();
   const [items, setItems] = useState<MenuItem[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
@@ -112,6 +114,26 @@ export default function MenuPage({ onItemSelect, initialCategory }: MenuPageProp
       <div className="bg-charcoal-900 sticky top-0 z-30 border-b border-charcoal-700/30">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 pt-4 pb-3">
           <h1 className="font-heading font-bold text-2xl sm:text-3xl text-cream-50 mb-3">Our Menu</h1>
+
+          {/* Closed announcement banner */}
+          {!isCafeOpen && (
+            <div className="mb-3 bg-rust-500/15 border border-rust-500/30 rounded-2xl p-3 sm:p-3.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-2.5 h-2.5 rounded-full bg-rust-400 flex-shrink-0" />
+                <div>
+                  <p className="text-rust-300 font-heading font-semibold text-xs sm:text-sm">
+                    Bhukkad Cafe is currently closed and is not accepting orders.
+                  </p>
+                  <p className="text-charcoal-400 text-xs hidden sm:block">
+                    You can browse all food items below.
+                  </p>
+                </div>
+              </div>
+              <span className="bg-rust-400/20 text-rust-300 border border-rust-400/30 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider flex-shrink-0">
+                Browsing Only
+              </span>
+            </div>
+          )}
 
           {/* Search bar */}
           <div className="relative mb-3">

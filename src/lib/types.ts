@@ -32,29 +32,68 @@ export interface OrderItem {
 
 export type OrderStatus =
   | 'pending'
+  | 'confirmed'
   | 'accepted'
   | 'preparing'
   | 'ready'
+  | 'out_for_delivery'
+  | 'delivered'
   | 'completed'
-  | 'rejected';
+  | 'rejected'
+  | 'cancelled';
 
-export type OrderType = 'dine_in' | 'takeaway';
+export type OrderType = 'dine_in' | 'takeaway' | 'delivery';
+
+export type PaymentMethod = 'qr' | 'cod';
+
+export type PaymentStatus =
+  | 'verification_pending'
+  | 'verified'
+  | 'rejected'
+  | 'cod_pending'
+  | 'paid';
+
+export interface OrderStatusHistory {
+  id: string;
+  order_id: string;
+  old_status: string | null;
+  new_status: string;
+  changed_by?: string | null;
+  note?: string | null;
+  created_at: string;
+}
 
 export interface Order {
   id: string;
   order_number: string;
+  view_token?: string | null;
   customer_name: string;
   mobile_number: string;
   order_type: OrderType;
-  table_number: string | null;
-  special_instructions: string | null;
+  table_number?: string | null;
+  delivery_address?: string | null;
+  landmark?: string | null;
+  delivery_instructions?: string | null;
+  special_instructions?: string | null;
   status: OrderStatus;
+  payment_method?: PaymentMethod;
+  payment_status?: PaymentStatus;
+  payment_screenshot_url?: string | null;
+  utr_number?: string | null;
+  payment_rejection_reason?: string | null;
+  payment_verified_at?: string | null;
+  delivery_partner_name?: string | null;
+  delivery_partner_phone?: string | null;
+  assigned_at?: string | null;
+  delivered_at?: string | null;
   subtotal: number;
+  delivery_charge?: number;
   total: number;
   estimated_minutes: number;
   created_at: string;
   updated_at: string;
   order_items?: OrderItem[];
+  status_history?: OrderStatusHistory[];
 }
 
 export interface CartItem {
@@ -64,13 +103,55 @@ export interface CartItem {
 
 export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   pending: 'Pending',
+  confirmed: 'Confirmed',
   accepted: 'Accepted',
   preparing: 'Preparing',
   ready: 'Ready',
+  out_for_delivery: 'Out for Delivery',
+  delivered: 'Delivered',
   completed: 'Completed',
   rejected: 'Rejected',
+  cancelled: 'Cancelled',
 };
 
+export const ORDER_TYPE_LABELS: Record<OrderType, string> = {
+  delivery: 'Delivery',
+  takeaway: 'Takeaway',
+  dine_in: 'Dine In',
+};
+
+export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
+  qr: 'Pay Using QR',
+  cod: 'Cash on Delivery',
+};
+
+export const PAYMENT_STATUS_LABELS: Record<PaymentStatus, string> = {
+  verification_pending: 'Verification Pending',
+  verified: 'Payment Verified',
+  rejected: 'Payment Rejected',
+  cod_pending: 'Cash on Delivery (Pending)',
+  paid: 'Paid',
+};
+
+// Tracking step timelines
+export const ORDER_STATUS_STEPS_DELIVERY: OrderStatus[] = [
+  'pending',
+  'confirmed',
+  'preparing',
+  'ready',
+  'out_for_delivery',
+  'delivered',
+];
+
+export const ORDER_STATUS_STEPS_PICKUP: OrderStatus[] = [
+  'pending',
+  'confirmed',
+  'preparing',
+  'ready',
+  'completed',
+];
+
+// Fallback steps array for backward compatibility
 export const ORDER_STATUS_STEPS: OrderStatus[] = [
   'pending',
   'accepted',
@@ -79,15 +160,22 @@ export const ORDER_STATUS_STEPS: OrderStatus[] = [
   'completed',
 ];
 
-export const ORDER_TYPE_LABELS: Record<OrderType, string> = {
-  dine_in: 'Dine In',
-  takeaway: 'Takeaway',
-};
+export interface CafePaymentSettings {
+  id: string;
+  upi_id: string;
+  merchant_name: string;
+  qr_image_url: string | null;
+  delivery_charge: number;
+  free_delivery_above: number | null;
+  is_active: boolean;
+  updated_at?: string;
+}
 
 // RPC responses
 export interface CreateOrderResponse {
   order_id: string;
   view_token: string;
+  order_number?: string;
 }
 
 export interface GetOrderByTokenResponse {
@@ -97,14 +185,27 @@ export interface GetOrderByTokenResponse {
     customer_name: string;
     mobile_number: string;
     order_type: OrderType;
-    table_number: string | null;
-    special_instructions: string | null;
+    table_number?: string | null;
+    delivery_address?: string | null;
+    landmark?: string | null;
+    delivery_instructions?: string | null;
+    special_instructions?: string | null;
     subtotal: number;
+    delivery_charge?: number;
     total: number;
     status: OrderStatus;
+    payment_method?: PaymentMethod;
+    payment_status?: PaymentStatus;
+    payment_screenshot_url?: string | null;
+    utr_number?: string | null;
+    payment_rejection_reason?: string | null;
+    delivery_partner_name?: string | null;
+    delivery_partner_phone?: string | null;
     estimated_minutes: number;
     created_at: string;
     updated_at: string;
+    assigned_at?: string | null;
+    delivered_at?: string | null;
   };
   items: Array<{
     menu_item_id: string;
@@ -113,6 +214,8 @@ export interface GetOrderByTokenResponse {
     unit_price: number;
     line_total: number;
   }>;
+  history?: OrderStatusHistory[];
+  payment_settings?: Partial<CafePaymentSettings>;
 }
 
 export interface Offer {
@@ -133,4 +236,3 @@ export interface Offer {
 export interface OfferSettings {
   show_today_offers: boolean;
 }
-

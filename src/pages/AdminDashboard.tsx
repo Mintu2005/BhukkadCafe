@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { supabase } from '@/lib/supabase';
+import { useCafeStatus } from '@/lib/cafe-status-service';
+import { initPushNotifications, unregisterAdminPushToken } from '@/lib/push-notifications';
 import type { Order, OrderStatus, MenuItem, Category, OrderItem, Offer } from '@/lib/types';
 import type { Session, AuthChangeEvent, User } from '@supabase/supabase-js';
 import { ORDER_STATUS_LABELS } from '@/lib/types';
@@ -39,22 +41,40 @@ import {
   Flame,
   Tag,
   Percent,
+  Truck,
+  Banknote,
 } from 'lucide-react';
 import { orderAlertPlayer, showBrowserOrderNotification } from '@/lib/order-alert-sound';
 import NewOrderAlertModal from '@/components/NewOrderAlertModal';
+import PaymentsTab from '@/components/admin/PaymentsTab';
+import DeliveryTab from '@/components/admin/DeliveryTab';
+import { normalizeOrder } from '@/lib/order-utils';
 
-type AdminTab = 'overview' | 'orders' | 'menu' | 'categories' | 'offers' | 'analytics';
-type AdminView = 'login' | 'dashboard' | 'unauthorized';
+type AdminTab = 'overview' | 'orders' | 'delivery' | 'payments' | 'menu' | 'categories' | 'offers' | 'analytics';
+type AdminView = 'loading' | 'login' | 'dashboard' | 'unauthorized';
 
-const STATUS_FLOW: OrderStatus[] = ['pending', 'accepted', 'preparing', 'ready', 'completed'];
+const STATUS_FLOW: OrderStatus[] = [
+  'pending',
+  'confirmed',
+  'accepted',
+  'preparing',
+  'ready',
+  'out_for_delivery',
+  'delivered',
+  'completed',
+];
 
-const STATUS_COLORS: Record<OrderStatus, string> = {
+const STATUS_COLORS: Record<string, string> = {
   pending: 'text-gold-400 bg-gold-400/10 border-gold-400/30',
+  confirmed: 'text-cream-400 bg-cream-400/10 border-cream-400/30',
   accepted: 'text-cream-400 bg-cream-400/10 border-cream-400/30',
   preparing: 'text-cream-400 bg-cream-400/10 border-cream-400/30',
   ready: 'text-green-400 bg-green-400/10 border-green-400/30',
+  out_for_delivery: 'text-blue-400 bg-blue-400/10 border-blue-400/30',
+  delivered: 'text-charcoal-300 bg-charcoal-700/50 border-charcoal-700',
   completed: 'text-charcoal-300 bg-charcoal-700/50 border-charcoal-700',
   rejected: 'text-rust-400 bg-rust-400/10 border-rust-400/30',
+  cancelled: 'text-rust-400 bg-rust-400/10 border-rust-400/30',
 };
 
 async function verifyAdminUser(user: User | null | undefined): Promise<boolean> {
@@ -100,7 +120,7 @@ async function verifyAdminUser(user: User | null | undefined): Promise<boolean> 
 }
 
 export default function AdminDashboard() {
-  const [view, setView] = useState<AdminView>('login');
+  const [view, setView] = useState<AdminView>('loading');
   const [tab, setTab] = useState<AdminTab>('overview');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -116,13 +136,16 @@ export default function AdminDashboard() {
 
   const checkSessionRole = useCallback(async (session: Session | null) => {
     if (!session?.user) {
+      localStorage.removeItem('bhukkad_last_view');
       setView((prev) => (prev === 'unauthorized' ? 'unauthorized' : 'login'));
       return;
     }
     const isAdmin = await verifyAdminUser(session.user);
     if (isAdmin) {
+      localStorage.setItem('bhukkad_last_view', 'admin');
       setView('dashboard');
     } else {
+      localStorage.removeItem('bhukkad_last_view');
       setView('unauthorized');
     }
   }, []);
@@ -136,6 +159,14 @@ export default function AdminDashboard() {
     });
     return () => sub.subscription.unsubscribe();
   }, [checkSessionRole]);
+
+  useEffect(() => {
+    if (view === 'dashboard') {
+      initPushNotifications().catch((err) => {
+        console.error('[AdminDashboard] Failed to init push notifications:', err);
+      });
+    }
+  }, [view]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -154,13 +185,36 @@ export default function AdminDashboard() {
       const isAdmin = await verifyAdminUser(data.session.user);
       if (!isAdmin) {
         await supabase.auth.signOut();
+        localStorage.removeItem('bhukkad_last_view');
         setView('unauthorized');
         setLoginError('Access denied: You do not have administrator privileges.');
       } else {
+        localStorage.setItem('bhukkad_last_view', 'admin');
+        window.location.hash = 'admin';
         setView('dashboard');
       }
     }
     setLoginLoading(false);
+  };
+
+  // Global Cafe Open/Closed Status
+  const { isOpen: isCafeOpen, toggleStatus: toggleCafeStatus } = useCafeStatus();
+  const [togglingCafeStatus, setTogglingCafeStatus] = useState(false);
+
+  const handleToggleCafeStatus = async () => {
+    setTogglingCafeStatus(true);
+    try {
+      await toggleCafeStatus();
+      addToast(
+        !isCafeOpen
+          ? '🟢 Cafe is now OPEN — Accepting Orders'
+          : '🔴 Cafe is now CLOSED — Orders Disabled'
+      );
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : 'Failed to update cafe status');
+    } finally {
+      setTogglingCafeStatus(false);
+    }
   };
 
   // Real-time Order Alert State
@@ -411,9 +465,20 @@ export default function AdminDashboard() {
     orderAlertPlayer.stopRinging();
     setUnhandledOrders([]);
     setIsAlertModalOpen(false);
+    localStorage.removeItem('bhukkad_last_view');
+    window.location.hash = '';
+    await unregisterAdminPushToken().catch(console.error);
     await supabase.auth.signOut();
     setView('login');
   };
+
+  if (view === 'loading') {
+    return (
+      <div className="min-h-screen bg-charcoal-950 flex items-center justify-center">
+        <div className="w-8 h-8 border-2 border-cream-400 border-t-transparent rounded-full animate-spin" />
+      </div>
+    );
+  }
 
   if (view === 'unauthorized') {
     return (
@@ -530,6 +595,30 @@ export default function AdminDashboard() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-3">
+            {/* Global Cafe Open / Closed Status Toggle */}
+            <button
+              onClick={handleToggleCafeStatus}
+              disabled={togglingCafeStatus}
+              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold transition-all active:scale-95 border flex-shrink-0 disabled:opacity-50 ${
+                isCafeOpen
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 border-emerald-500/40 shadow-sm shadow-emerald-950'
+                  : 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border-rose-500/40 shadow-sm shadow-rose-950'
+              }`}
+              title="Click to toggle Cafe Open / Closed ordering status"
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isCafeOpen ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
+                }`}
+              />
+              <span className="hidden sm:inline">
+                {isCafeOpen ? '🟢 OPEN — Accepting Orders' : '🔴 CLOSED — Orders Disabled'}
+              </span>
+              <span className="sm:hidden font-bold">
+                {isCafeOpen ? '🟢 OPEN' : '🔴 CLOSED'}
+              </span>
+            </button>
+
             {/* Audio Alert Status / Unlock Button */}
             {!audioUnlocked ? (
               <button
@@ -586,6 +675,8 @@ export default function AdminDashboard() {
           {[
             { id: 'overview' as AdminTab, label: 'Overview', icon: TrendingUp },
             { id: 'orders' as AdminTab, label: 'Orders', icon: ShoppingBag },
+            { id: 'delivery' as AdminTab, label: 'Delivery', icon: Truck },
+            { id: 'payments' as AdminTab, label: 'Payments & QR', icon: Banknote },
             { id: 'menu' as AdminTab, label: 'Menu', icon: UtensilsCrossed },
             { id: 'categories' as AdminTab, label: 'Categories', icon: Package },
             { id: 'offers' as AdminTab, label: 'Offers & Specials', icon: Flame },
@@ -639,6 +730,8 @@ export default function AdminDashboard() {
             }}
           />
         )}
+        {tab === 'delivery' && <DeliveryTab addToast={addToast} />}
+        {tab === 'payments' && <PaymentsTab addToast={addToast} />}
         {tab === 'menu' && <MenuTab addToast={addToast} />}
         {tab === 'categories' && <CategoryTab addToast={addToast} />}
         {tab === 'offers' && <OffersTab addToast={addToast} />}
@@ -1002,8 +1095,8 @@ function OverviewTab({ addToast, unhandledCount = 0 }: { addToast?: (m: string) 
       today.setHours(0, 0, 0, 0);
 
       const [ordersRes, pendingRes, itemsRes, recentRes] = await Promise.all([
-        supabase.from('orders').select('total, created_at').neq('status', 'rejected'),
-        supabase.from('orders').select('id').in('status', ['pending', 'accepted', 'preparing']),
+        supabase.from('orders').select('*').neq('status', 'rejected'),
+        supabase.from('orders').select('id').in('status', ['pending', 'accepted', 'confirmed', 'preparing', 'ready', 'out_for_delivery']),
         supabase.from('menu_items').select('id', { count: 'exact', head: true }),
         supabase
           .from('orders')
@@ -1012,18 +1105,31 @@ function OverviewTab({ addToast, unhandledCount = 0 }: { addToast?: (m: string) 
           .limit(5),
       ]);
 
-      const ordersData = (ordersRes.data ?? []) as Array<{ total: string | number; created_at: string }>;
-      const todayRevenue = ordersData
-        .filter((o) => new Date(o.created_at) >= today)
-        .reduce((sum: number, o) => sum + Number(o.total), 0);
+      const rawOrders: Order[] = (ordersRes.data ?? []).map((o: any) => normalizeOrder(o));
+      const todayRevenue = rawOrders
+        .filter((o: Order) => {
+          const d = new Date(o.created_at);
+          if (d < today) return false;
+          // Accounting Rule: Do NOT count unverified QR payments as collected revenue
+          if (o.payment_method === 'qr' && o.payment_status !== 'verified') return false;
+          if (
+            o.payment_method === 'cod' &&
+            o.payment_status !== 'paid' &&
+            o.status !== 'delivered' &&
+            o.status !== 'completed'
+          )
+            return false;
+          return true;
+        })
+        .reduce((sum: number, o: Order) => sum + Number(o.total || 0), 0);
 
       setStats({
-        totalOrders: ordersData.length ?? 0,
+        totalOrders: rawOrders.length ?? 0,
         pendingOrders: pendingRes.data?.length ?? 0,
         todayRevenue,
         totalItems: itemsRes.count ?? 0,
       });
-      setRecentOrders((recentRes.data ?? []) as Order[]);
+      setRecentOrders((recentRes.data ?? []).map((o: any) => normalizeOrder(o)));
       setLoading(false);
     };
     fetchStats();
@@ -1135,7 +1241,7 @@ function OrdersTab({
       setError(error.message || 'Failed to fetch orders');
     }
     if (data) {
-      setOrders(data as Order[]);
+      setOrders(data.map((o: any) => normalizeOrder(o)));
     }
     setLoading(false);
   }, [filter]);
@@ -1220,7 +1326,10 @@ function OrdersTab({
     { value: 'accepted', label: 'Accepted' },
     { value: 'preparing', label: 'Preparing' },
     { value: 'ready', label: 'Ready' },
+    { value: 'out_for_delivery', label: 'Out for Delivery' },
+    { value: 'delivered', label: 'Delivered' },
     { value: 'completed', label: 'Completed' },
+    { value: 'rejected', label: 'Rejected' },
   ];
 
   return (
@@ -1381,16 +1490,55 @@ function OrderCard({
         </button>
       </div>
 
-      <div className="flex items-center gap-3 text-xs text-charcoal-300 mb-3">
-        <span className="flex items-center gap-1">
-          {order.order_type === 'dine_in' ? <UtensilsCrossed size={13} /> : <Package size={13} />}
-          {order.order_type === 'dine_in' ? `Dine In${order.table_number ? ` • ${order.table_number}` : ''}` : 'Takeaway'}
+      <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs text-charcoal-300 mb-2">
+        <span className="flex items-center gap-1 font-medium text-cream-200">
+          {order.order_type === 'delivery' ? (
+            <Truck size={13} className="text-cream-400" />
+          ) : order.order_type === 'dine_in' ? (
+            <UtensilsCrossed size={13} className="text-cream-400" />
+          ) : (
+            <Package size={13} className="text-cream-400" />
+          )}
+          {order.order_type === 'delivery'
+            ? 'Delivery'
+            : order.order_type === 'dine_in'
+            ? `Dine In${order.table_number ? ` • Table ${order.table_number}` : ''}`
+            : 'Takeaway'}
         </span>
+
         <span>•</span>
         <span>{itemCount} item{itemCount !== 1 ? 's' : ''}</span>
         <span>•</span>
-        <span className="text-cream-400 font-bold">&#8377;{order.total}</span>
+        <span className="text-gold-300 font-bold">₹{order.total}</span>
+
+        {/* Payment Badge */}
+        <span
+          className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ml-auto ${
+            order.payment_status === 'verified' || order.payment_status === 'paid'
+              ? 'bg-green-500/15 text-green-300 border-green-500/30'
+              : order.payment_status === 'rejected'
+              ? 'bg-rust-500/15 text-rust-300 border-rust-500/30'
+              : 'bg-gold-500/15 text-gold-300 border-gold-400/30'
+          }`}
+        >
+          {order.payment_method === 'qr' ? 'UPI QR' : 'COD'} •{' '}
+          {order.payment_status === 'verified'
+            ? 'VERIFIED'
+            : order.payment_status === 'paid'
+            ? 'PAID'
+            : order.payment_status === 'rejected'
+            ? 'REJECTED'
+            : 'PENDING'}
+        </span>
       </div>
+
+      {order.order_type === 'delivery' && order.delivery_address && (
+        <p className="text-charcoal-300 text-xs mb-2 truncate">
+          <span className="text-charcoal-400">Address: </span>
+          {order.delivery_address}
+          {order.landmark ? ` (Near ${order.landmark})` : ''}
+        </p>
+      )}
 
       {order.order_items && order.order_items.length > 0 && (
         <p className="text-charcoal-400 text-xs mb-3 truncate">
@@ -1403,45 +1551,49 @@ function OrderCard({
       )}
 
       {/* Action buttons */}
-      {order.status !== 'completed' && order.status !== 'rejected' && (
+      {order.status !== 'completed' && order.status !== 'delivered' && order.status !== 'rejected' && (
         <div className="flex gap-2 flex-wrap">
           {(() => {
             const actions: { label: string; status: OrderStatus; icon?: React.ReactNode } | null =
               order.status === 'pending'
                 ? { label: 'Accept', status: 'accepted', icon: <Check size={14} strokeWidth={3} /> }
-                : order.status === 'accepted'
+                : order.status === 'accepted' || (order.status as string) === 'confirmed'
                 ? { label: 'Start Preparing', status: 'preparing', icon: <ChefHat size={14} /> }
                 : order.status === 'preparing'
                 ? { label: 'Mark Ready', status: 'ready', icon: <Bell size={14} /> }
                 : order.status === 'ready'
-                ? { label: 'Complete Order', status: 'completed', icon: <Package size={14} /> }
+                ? order.order_type === 'delivery'
+                  ? { label: 'Dispatch (Out for Delivery)', status: 'out_for_delivery', icon: <Truck size={14} /> }
+                  : { label: 'Complete Order', status: 'completed', icon: <Package size={14} /> }
+                : order.status === 'out_for_delivery'
+                ? { label: 'Mark Delivered', status: 'delivered', icon: <Package size={14} /> }
                 : null;
 
             return (
               <>
-                      {actions && (
-                        <button
-                          onClick={() => onStatusChange(order.id, actions.status)}
-                          disabled={disabled}
-                          className={`flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-full transition-colors ${
-                            disabled ? 'opacity-60 cursor-not-allowed' : 'bg-cream-400 hover:bg-cream-300 text-charcoal-900'
-                          }`}
-                        >
-                          {actions.icon}
-                          {actions.label}
-                        </button>
-                      )}
+                {actions && (
+                  <button
+                    onClick={() => onStatusChange(order.id, actions.status)}
+                    disabled={disabled}
+                    className={`flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-full transition-colors ${
+                      disabled ? 'opacity-60 cursor-not-allowed' : 'bg-cream-400 hover:bg-cream-300 text-charcoal-900'
+                    }`}
+                  >
+                    {actions.icon}
+                    {actions.label}
+                  </button>
+                )}
 
-                      <button
-                        onClick={() => onStatusChange(order.id, 'rejected')}
-                        disabled={disabled}
-                        className={`flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-full transition-colors ${
-                          disabled ? 'opacity-60 cursor-not-allowed' : 'bg-rust-500/20 hover:bg-rust-500/30 text-rust-400'
-                        }`}
-                      >
-                        <X size={14} strokeWidth={3} />
-                        Cancel
-                      </button>
+                <button
+                  onClick={() => onStatusChange(order.id, 'rejected')}
+                  disabled={disabled}
+                  className={`flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-full transition-colors ${
+                    disabled ? 'opacity-60 cursor-not-allowed' : 'bg-rust-500/20 hover:bg-rust-500/30 text-rust-400'
+                  }`}
+                >
+                  <X size={14} strokeWidth={3} />
+                  Cancel / Reject
+                </button>
               </>
             );
           })()}
@@ -1465,21 +1617,24 @@ function OrderDetailModal({ order, onClose }: { order: Order; onClose: () => voi
   return (
     <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center">
       <div className="absolute inset-0 bg-charcoal-950/80 backdrop-blur-sm animate-fade-in" onClick={onClose} />
-      <div className="relative w-full sm:max-w-md max-h-[85vh] overflow-y-auto bg-charcoal-800 rounded-t-3xl sm:rounded-3xl animate-slide-up scrollbar-hide">
+      <div className="relative w-full sm:max-w-lg max-h-[85vh] overflow-y-auto bg-charcoal-800 rounded-t-3xl sm:rounded-3xl animate-slide-up scrollbar-hide">
         <div className="sticky top-0 bg-charcoal-800 p-4 border-b border-charcoal-700/30 flex items-center justify-between">
           <div>
             <h2 className="font-heading font-bold text-lg text-cream-50">{order.order_number}</h2>
             <div className="text-charcoal-400 text-xs">{new Date(order.created_at).toLocaleString()}</div>
           </div>
           <div className="flex items-center gap-2">
-            <span className={`text-xs font-bold px-2 py-0.5 rounded-full border ${STATUS_COLORS[order.status]}`}>{ORDER_STATUS_LABELS[order.status]}</span>
+            <span className={`text-xs font-bold px-2.5 py-0.5 rounded-full border ${STATUS_COLORS[order.status]}`}>
+              {ORDER_STATUS_LABELS[order.status]}
+            </span>
           </div>
           <button onClick={onClose} className="text-charcoal-400 hover:text-cream-200">
             <X size={20} />
           </button>
         </div>
+
         <div className="p-4 space-y-4">
-          <div className="grid grid-cols-2 gap-3 text-sm">
+          <div className="grid grid-cols-2 gap-3 text-xs sm:text-sm bg-charcoal-900/60 p-3 rounded-2xl border border-charcoal-700/40">
             <div>
               <p className="text-charcoal-400 text-xs">Customer</p>
               <p className="text-cream-50 font-medium">{order.customer_name}</p>
@@ -1491,7 +1646,11 @@ function OrderDetailModal({ order, onClose }: { order: Order; onClose: () => voi
             <div>
               <p className="text-charcoal-400 text-xs">Order Type</p>
               <p className="text-cream-50 font-medium capitalize">
-                {order.order_type === 'dine_in' ? 'Dine In' : 'Takeaway'}
+                {order.order_type === 'delivery'
+                  ? 'Delivery'
+                  : order.order_type === 'dine_in'
+                  ? 'Dine In'
+                  : 'Takeaway'}
               </p>
             </div>
             {order.table_number && (
@@ -1500,29 +1659,70 @@ function OrderDetailModal({ order, onClose }: { order: Order; onClose: () => voi
                 <p className="text-cream-50 font-medium">{order.table_number}</p>
               </div>
             )}
+            <div>
+              <p className="text-charcoal-400 text-xs">Payment Method</p>
+              <p className="text-cream-50 font-medium uppercase">{order.payment_method || 'COD'}</p>
+            </div>
+            <div>
+              <p className="text-charcoal-400 text-xs">Payment Status</p>
+              <p className="text-gold-300 font-semibold uppercase">{order.payment_status || 'PENDING'}</p>
+            </div>
           </div>
 
-                {order.order_items?.map((oi) => (
-                  <div key={oi.id} className="flex items-center justify-between text-sm bg-charcoal-900 rounded-lg p-2.5">
-                    <div className="flex items-center gap-2">
-                      <span className="bg-charcoal-700 text-cream-300 text-xs font-bold rounded-full w-6 h-6 flex items-center justify-center">
-                        {oi.quantity}
-                      </span>
-                      <div>
-                        <div className="text-cream-100">{oi.item_name}</div>
-                        <div className="text-charcoal-400 text-xs">₹{oi.price.toFixed(2)} each</div>
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-charcoal-300">₹{(oi.price * oi.quantity).toFixed(2)}</div>
-                      <div className="text-charcoal-500 text-xs">₹{oi.price.toFixed(2)} × {oi.quantity}</div>
-                    </div>
-                  </div>
-                ))}
+          {order.order_type === 'delivery' && (
+            <div className="bg-charcoal-900/60 p-3 rounded-2xl border border-charcoal-700/40 text-xs space-y-1">
+              <p className="text-cream-200 font-semibold">Delivery Address:</p>
+              <p className="text-charcoal-300">{order.delivery_address || 'Not specified'}</p>
+              {order.landmark && <p className="text-charcoal-400">Landmark: {order.landmark}</p>}
+              {order.delivery_instructions && (
+                <p className="text-charcoal-400 italic">Instructions: {order.delivery_instructions}</p>
+              )}
+            </div>
+          )}
 
-          <div className="border-t border-charcoal-700/50 pt-3 flex justify-between">
-            <span className="text-cream-50 font-heading font-bold">Total</span>
-            <span className="text-cream-400 font-heading font-bold text-lg">&#8377;{order.total}</span>
+          {order.utr_number && (
+            <div className="bg-charcoal-900/60 p-3 rounded-2xl border border-charcoal-700/40 text-xs">
+              <span className="text-charcoal-400">UPI Reference / UTR: </span>
+              <span className="font-mono font-bold text-gold-300">{order.utr_number}</span>
+            </div>
+          )}
+
+          {/* Items */}
+          <div className="space-y-2">
+            <h4 className="text-xs font-semibold text-charcoal-300 uppercase tracking-wider">Ordered Items</h4>
+            {order.order_items?.map((oi) => (
+              <div key={oi.id} className="flex items-center justify-between text-sm bg-charcoal-900 rounded-xl p-2.5">
+                <div className="flex items-center gap-2">
+                  <span className="bg-charcoal-700 text-cream-300 text-xs font-bold rounded-full w-6 h-6 flex items-center justify-center">
+                    {oi.quantity}
+                  </span>
+                  <div>
+                    <div className="text-cream-100">{oi.item_name}</div>
+                    <div className="text-charcoal-400 text-xs">₹{oi.price.toFixed(2)} each</div>
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="text-charcoal-200 font-medium">₹{(oi.price * oi.quantity).toFixed(2)}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="border-t border-charcoal-700/50 pt-3 space-y-1 text-sm">
+            <div className="flex justify-between text-charcoal-400 text-xs">
+              <span>Subtotal</span>
+              <span>₹{order.subtotal.toFixed(2)}</span>
+            </div>
+            {order.delivery_charge && order.delivery_charge > 0 ? (
+              <div className="flex justify-between text-charcoal-400 text-xs">
+                <span>Delivery Charge</span>
+                <span>₹{order.delivery_charge.toFixed(2)}</span>
+              </div>
+            ) : null}
+            <div className="flex justify-between pt-1 border-t border-charcoal-700/40">
+              <span className="text-cream-50 font-heading font-bold">Total</span>
+              <span className="text-cream-400 font-heading font-extrabold text-lg">₹{order.total.toFixed(2)}</span>
+            </div>
           </div>
         </div>
       </div>

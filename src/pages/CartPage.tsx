@@ -1,4 +1,5 @@
 import { useCart } from '@/lib/cart-context';
+import { useCafeStatus } from '@/lib/cafe-status-service';
 import QuantitySelector from '@/components/QuantitySelector';
 import type { PageId } from '@/components/BottomNav';
 import { Trash2, ShoppingBag, ArrowRight, X } from 'lucide-react';
@@ -10,6 +11,7 @@ interface CartPageProps {
 
 export default function CartPage({ onNavigate }: CartPageProps) {
   const { items, updateQuantity, removeFromCart, clearCart, getSubtotal, getTotalItems } = useCart();
+  const { isOpen: isCafeOpen } = useCafeStatus();
 
   const subtotal = getSubtotal();
   const totalItems = getTotalItems();
@@ -130,13 +132,32 @@ export default function CartPage({ onNavigate }: CartPageProps) {
           </div>
         </div>
 
+        {/* Closed warning banner */}
+        {!isCafeOpen && (
+          <div className="mt-4 bg-rust-500/15 border border-rust-500/40 rounded-2xl p-4 text-center">
+            <p className="text-rust-300 font-heading font-semibold text-sm">
+              Bhukkad Cafe is currently closed and is not accepting orders.
+            </p>
+            <p className="text-charcoal-400 text-xs mt-1">
+              You can keep your items saved in cart, but checkout is paused until we re-open.
+            </p>
+          </div>
+        )}
+
         {/* Checkout button */}
         <button
           onClick={() => onNavigate('checkout')}
-          className="mt-4 w-full bg-cream-400 hover:bg-cream-300 text-charcoal-900 font-heading font-bold text-base py-4 rounded-full transition-all duration-200 active:scale-95 flex items-center justify-center gap-2"
+          disabled={!isCafeOpen}
+          className="mt-4 w-full bg-cream-400 hover:bg-cream-300 text-charcoal-900 font-heading font-bold text-base py-4 rounded-full transition-all duration-200 active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed flex items-center justify-center gap-2"
         >
-          Proceed to Checkout
-          <ArrowRight size={20} strokeWidth={2.5} />
+          {isCafeOpen ? (
+            <>
+              Proceed to Checkout
+              <ArrowRight size={20} strokeWidth={2.5} />
+            </>
+          ) : (
+            <>Orders Currently Disabled</>
+          )}
         </button>
       </div>
     </div>
